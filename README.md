@@ -93,6 +93,8 @@ message, one language.
 | `DELETE` | `/push/subscribe` | Unregister a push endpoint from **every** topic |
 | `GET` | `/vapid-key` | Get VAPID public key for push setup |
 | `GET` | `/:topic/push/receipts?since=<ts>&id=<msg>` | Delivery receipts since a Unix timestamp (optionally one message); 24-hour window, newest 500 |
+| `POST` | `/:topic/push/engagement` | Report `opened` / `dismissed` for a message (service-worker only) |
+| `GET` | `/:topic/push/engagement?since=<ts>&id=<msg>` | Engagement aggregate since a Unix timestamp (optionally one message); 24-hour window, newest 500 |
 | `GET` | `/push/budget` | Origin Web Push day count (`attempted`/`skipped`/`throttled`/`paused_until`/`warn`); no topic, no log |
 
 Both unsubscribe endpoints take `{"endpoint": "https://…"}` as the body.
@@ -144,6 +146,38 @@ knowing the topic is the credential; the endpoint URL and its hash are never
 returned, so don't "fix" the lack of a token by adding one.
 
 
+
+### Engagement
+
+Delivery receipts (#56) say whether the push service *accepted* the message;
+engagement says whether a *person* acted on it. The service worker reports two
+events — `opened` (`notificationclick`) and `dismissed` (`notificationclose`) —
+and the publisher polls the aggregate on the topic:
+
+```bash
+curl "https://your-worker.dev/alerts/push/engagement?since=$(date +%s)&id=<uuid>"
+# {"messages":[{"id":"<uuid>","opened":2,"dismissed":5,"attempted":9,"pending":2}]}
+```
+
+`POST /:topic` returns `X-Push-Engagement: /alerts/push/engagement?id=<uuid>`
+whenever it also returns a receipts URL. The response is aggregate only — never
+an endpoint or its hash — and knowing the topic is the credential, the same
+sentence as receipts. `attempted` is the count of accepted delivery receipts
+for the message and `pending = attempted − opened − dismissed` (floored at 0);
+both are omitted when no receipt was recorded. Rows live 24 hours, pruned on the
+next publish.
+
+- Poll engagement if you care whether a person acted; do not treat a missing
+  row as failure.
+- A high `dismissed` relative to `opened` on a repeating script is the signal to
+  quiet that script (`X-Push: 0`, a higher min-priority on the device, or a
+  dedicated topic). Pigeon will not auto-suppress — one person's dismiss must
+  not silence another's phone on a shared topic.
+- `pending` that never drains is normal for Safari and Firefox declarative
+  display (no service worker runs, so no event can be reported). Do not
+  republish to "fix" it — republishing spends the origin budget #61 counts.
+- `notificationclose` is unreliable (it does not fire for every UA, and not when
+  the OS expires the toast); an absence is `pending`, never `ignored`.
 
 ### Fan-out deadlines and per-network slots
 

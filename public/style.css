@@ -1058,6 +1058,17 @@ button {
   gap: 0.4rem;
 }
 
+/* Engagement proof (#66): a quiet, publisher-only operational line under the
+   card. Subscribers never see it — only the browser that sent the message. */
+.msg-engagement {
+  margin-top: 0.6rem;
+  font-size: 0.78rem;
+  color: var(--color-text-secondary);
+}
+.msg-engagement[hidden] {
+  display: none;
+}
+
 /* A real <button>, not a <span> — the chips were previously unreachable by
    keyboard, so tag filtering couldn't be used without a mouse. */
 .tag-chip {

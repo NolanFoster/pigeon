@@ -478,6 +478,7 @@ self.addEventListener('push', (event) => {
   }
 
   event.waitUntil((async () => {
+    await flushPendingEngagement();
     const d = unwrapPush(data);
     // Thin E2EE push (encrypted but no ct): show the generic toast immediately,
     // then try to fetch + decrypt the full envelope and replace it.
@@ -515,6 +516,64 @@ async function copyShadeBody(data) {
   await clients.openWindow(url);
 }
 
+// ---------------------------------------------------------------------------
+// #66 engagement proof: the shade reports back whether a person acted
+// ---------------------------------------------------------------------------
+
+// POST one engagement event for a message. Returns true when the server
+// accepted it. `endpoint` is the browser's own subscription endpoint — the
+// server hashes it (never stores it) and dedupes one row per (message, device).
+async function postEngagement(topic, id, event) {
+  let endpoint = null;
+  try {
+    const sub = await self.registration.pushManager.getSubscription();
+    endpoint = sub ? sub.endpoint : null;
+  } catch (err) {
+    console.warn('SW engagement: could not read subscription:', err);
+  }
+  if (!endpoint) return false; // no endpoint -> no dedupe; don't queue a useless row
+  try {
+    const res = await fetch(`/${encodeURIComponent(topic)}/push/engagement`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, event, endpoint }),
+    });
+    return res.ok;
+  } catch (err) {
+    console.warn('SW engagement POST failed:', err);
+    return false;
+  }
+}
+
+async function reportEngagement(data, event) {
+  if (!data || !data.topic || !data.id) return;
+  const ok = await postEngagement(data.topic, data.id, event);
+  if (ok) {
+    try { await PigeonKeystore.deleteEngagementPending(data.id); } catch (err) { /* noop */ }
+  } else {
+    // Retry once on the next push / notificationclick for this message.
+    try { await PigeonKeystore.putEngagementPending(data.topic, data.id, event); } catch (err) {
+      console.warn('SW engagement: could not queue retry:', err);
+    }
+  }
+}
+
+// Retry each pending engagement POST exactly once. Cleared whether it succeeds
+// or fails — never retry forever, and never from a timer (a timer wakes the
+// worker and spends the startup budget #52 exists to protect).
+async function flushPendingEngagement() {
+  let pending = [];
+  try { pending = await PigeonKeystore.getEngagementPending(); } catch (err) {
+    console.warn('SW engagement: could not read retry queue:', err);
+    return;
+  }
+  for (const p of pending || []) {
+    if (!p || !p.topic || !p.id) continue;
+    await postEngagement(p.topic, p.id, p.event);
+    try { await PigeonKeystore.deleteEngagementPending(p.id); } catch (err) { /* noop */ }
+  }
+}
+
 self.addEventListener('notificationclick', (event) => {
   const data = event.notification.data || {};
 
@@ -545,5 +604,23 @@ self.addEventListener('notificationclick', (event) => {
     // No X-Click: body-tap opens the topic (deep link), not the bare shell.
     url = `/?topic=${encodeURIComponent(data.topic)}`;
   }
-  event.waitUntil(clients.openWindow(url));
+  event.waitUntil((async () => {
+    // Retry any earlier failed report first, then report this click.
+    await flushPendingEngagement();
+    try {
+      await clients.openWindow(url);
+    } catch (err) {
+      console.warn('openWindow failed:', err);
+    }
+    // Report opened even if openWindow failed: the person acted; the window
+    // failing is a separate bug.
+    await reportEngagement(data, 'opened');
+  })());
+});
+
+// notificationclose is unreliable (it does not fire for every UA, and not when
+// the OS expires the toast), but when it does fire it is a genuine dismiss.
+self.addEventListener('notificationclose', (event) => {
+  const data = event.notification.data || {};
+  event.waitUntil(reportEngagement(data, 'dismissed'));
 });
