@@ -25,6 +25,12 @@ const state = {
   // filter never leaks across topic switches; the URL mirrors it so a
   // filtered view can be shared and restored after reload.
   filterTags: new Map(),
+  // message id -> topic, for messages this browser published in this session
+  // (#66). Engagement is an operational signal for the publisher, so the line
+  // renders only on cards we sent — subscribers see nothing.
+  publishedIds: new Map(),
+  // message id -> { opened, dismissed } polled from /:topic/push/engagement
+  engagement: new Map(),
 };
 
 // fetch() resolves for 4xx/5xx, so a bare `await fetch(...)` inside a try block
@@ -1809,6 +1815,16 @@ function buildCard(msg, ctx) {
     card.appendChild(tags);
   }
 
+  // Engagement is a publisher-only operational signal (#66): reserve a quiet
+  // line on cards this browser published, filled once the poll returns.
+  if (state.publishedIds.has(msg.id)) {
+    const eng = document.createElement('div');
+    eng.className = 'msg-engagement';
+    eng.dataset.msgId = msg.id;
+    eng.hidden = true;
+    card.appendChild(eng);
+  }
+
   return card;
 }
 
@@ -1819,6 +1835,7 @@ function cardSignature(msg, ctx) {
   return JSON.stringify([
     msg.title, msg.message, msg.tags, msg.priority, msg.image, msg.imageAlt,
     !!msg.markdown, !!msg._locked, ctx.isTodo, ctx.isDone, ctx.editingThis,
+    state.publishedIds.has(msg.id),
   ]);
 }
 
@@ -2456,6 +2473,34 @@ document.addEventListener('keydown', (e) => {
   }
 });
 
+// Poll engagement for one message this browser published (#66). One poll per
+// trigger, never a tight loop: once shortly after publish, and once per
+// visibility return. The response is aggregate only — no endpoint, no hash.
+async function pollEngagement(topic, id) {
+  try {
+    const since = Math.floor(Date.now() / 1000) - 24 * 3600;
+    const res = await apiFetch(`/${topic}/push/engagement?since=${since}&id=${encodeURIComponent(id)}`);
+    const data = await res.json();
+    const row = (data.messages || []).find((m) => m.id === id);
+    if (row) state.engagement.set(id, { opened: row.opened, dismissed: row.dismissed });
+    refreshEngagementLines();
+  } catch (err) {
+    console.warn('Engagement poll failed:', err);
+  }
+}
+
+// Update every reserved engagement line from the cached poll results, in place
+// (no card rebuild, so focus and scroll survive).
+function refreshEngagementLines() {
+  document.querySelectorAll('.msg-engagement').forEach((el) => {
+    const e = state.engagement.get(el.dataset.msgId);
+    if (e) {
+      el.textContent = `${e.opened} opened · ${e.dismissed} dismissed`;
+      el.hidden = false;
+    }
+  });
+}
+
 async function sendMessage() {
   const body = editor ? editor.getMarkdown().trim() : '';
   if (!body || !state.activeTopic) return;
@@ -2475,6 +2520,7 @@ async function sendMessage() {
     : () => {};
 
   sendBtn.disabled = true;
+  let publishedId = null;
   try {
     if (isE2eeTopic(topic)) {
       const key = state.topicKeys[topic];
@@ -2489,7 +2535,7 @@ async function sendMessage() {
       const meta = state.topicMeta[topic];
       const fields = { title, message: body, tags, markdown: true };
       const envelope = await PigeonCrypto.encryptFields(key, fields, meta.salt, meta.iter);
-      await apiFetch(`/${topic}`, {
+      const res = await apiFetch(`/${topic}`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/vnd.pigeon.e2ee+json',
@@ -2498,6 +2544,7 @@ async function sendMessage() {
         },
         body: envelope,
       });
+      publishedId = res.headers.get('X-Message-Id');
     } else {
       if (editing) {
         await apiFetch(`/${editing.topic}/messages/${editing.id}`, { method: 'DELETE' });
@@ -2507,11 +2554,12 @@ async function sendMessage() {
       if (tags) headers['X-Tags'] = tags;
       headers['X-Markdown'] = '1';
       headers['X-Priority'] = priority;
-      await apiFetch(`/${topic}`, {
+      const res = await apiFetch(`/${topic}`, {
         method: 'POST',
         headers,
         body,
       });
+      publishedId = res.headers.get('X-Message-Id');
     }
     if (editor) editor.setMarkdown('');
     composeTitle.value = '';
@@ -2525,6 +2573,13 @@ async function sendMessage() {
       renderMessages();
     }
     announce(editing ? 'Message saved' : 'Message sent');
+    if (publishedId) {
+      state.publishedIds.set(publishedId, topic);
+      renderMessages();
+      // One poll shortly after publish (the fan-out and any click need a
+      // moment); the visibility-return handler polls again.
+      setTimeout(() => { pollEngagement(topic, publishedId); }, 4000);
+    }
   } catch (err) {
     console.error('Send failed:', err);
     cancelRepublish();
@@ -3318,6 +3373,11 @@ document.addEventListener('visibilitychange', async () => {
         console.warn(`Refresh for ${topic} failed:`, err);
       }
     }
+  }
+  // Poll engagement for messages this browser published (#66): one poll per
+  // visibility return, no tight loop.
+  for (const [id, topic] of state.publishedIds) {
+    pollEngagement(topic, id);
   }
   renderConnectionStatus();
 });

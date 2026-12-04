@@ -161,6 +161,8 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         .get_async("/:topic/json", routes::poll::handle)
         .get_async("/:topic/messages/:id", routes::poll::get_one)
         .get_async("/:topic/push/receipts", routes::push::receipts)
+        .post_async("/:topic/push/engagement", routes::push::engagement_post)
+        .get_async("/:topic/push/engagement", routes::push::engagement_get)
         .get_async("/push/budget", routes::push::budget)
         .get_async("/:topic/sse", routes::subscribe::handle)
         .delete_async("/:topic/messages", routes::poll::delete)

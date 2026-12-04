@@ -1,7 +1,7 @@
 use worker::*;
 use worker::wasm_bindgen::JsValue;
 
-use crate::models::{Message, PushReceipt, PushSubscriptionRecord};
+use crate::models::{EngagementMessage, Message, PushReceipt, PushSubscriptionRecord};
 
 // Replay bound (ntfy 2.28 parity): never return an unbounded topic. The SQL
 // below asks for one extra row (LIMIT 501) so callers can detect truncation
@@ -346,6 +346,132 @@ pub async fn prune_old_push_receipts(db: &D1Database, topic: &str, cutoff: i64) 
     Ok(())
 }
 
+/// Record one engagement event (#66). One row per (message_id, endpoint_hash):
+/// the UNIQUE key collapses every report from one device on one message, and
+/// the upsert keeps `opened` winning over a later `dismissed` — a click can be
+/// followed by a close on some engines, and a dismiss must not downgrade an
+/// open. `created_at` is set once on insert and not touched by the update.
+pub async fn insert_engagement(
+    db: &D1Database,
+    message_id: &str,
+    topic: &str,
+    endpoint_hash: &str,
+    event: &str,
+    now: i64,
+) -> Result<()> {
+    let stmt = db.prepare(
+        "INSERT INTO push_engagement (message_id, topic, endpoint_hash, event, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?5)
+         ON CONFLICT(message_id, endpoint_hash) DO UPDATE SET
+           event = CASE
+             WHEN excluded.event = 'opened' OR push_engagement.event = 'opened' THEN 'opened'
+             ELSE 'dismissed'
+           END,
+           updated_at = ?5",
+    );
+    stmt.bind(&[
+        JsValue::from_str(message_id),
+        JsValue::from_str(topic),
+        JsValue::from_str(endpoint_hash),
+        JsValue::from_str(event),
+        JsValue::from(now as f64),
+    ])?
+    .run()
+    .await?;
+    Ok(())
+}
+
+/// Number of engagement rows written for the topic in the last 60 seconds. The
+/// POST rate cap (#66): a flood of engagement reports must not turn D1 into a
+/// log sink. 30 inserts/minute/topic is the ceiling.
+pub async fn count_engagement_since(db: &D1Database, topic: &str, since: i64) -> Result<u32> {
+    let stmt = db.prepare(
+        "SELECT COUNT(*) as count FROM push_engagement WHERE topic = ?1 AND created_at >= ?2",
+    );
+    let result = stmt
+        .bind(&[JsValue::from_str(topic), JsValue::from(since as f64)])?
+        .first::<u32>(Some("count"))
+        .await?;
+    Ok(result.unwrap_or(0))
+}
+
+/// Aggregate engagement for a topic since a cursor, optionally one message id.
+///
+/// The message set is the union of messages with an engagement row in the
+/// window and messages with an accepted delivery receipt in the window — a
+/// declarative toast (Safari / Firefox declarative push) never runs the worker,
+/// so it produces no engagement row and must still surface as
+/// `pending == attempted`. `opened`/`dismissed`/`attempted` are cumulative for
+/// each message (the retention window is 24h, so "cumulative" is bounded);
+/// `attempted` is NULL (omitted from the response) when #56 wrote no accepted
+/// receipt for the message.
+pub async fn get_push_engagement(
+    db: &D1Database,
+    topic: &str,
+    since: i64,
+    message_id: Option<&str>,
+) -> Result<Vec<EngagementMessage>> {
+    let query = r#"
+WITH ids AS (
+    SELECT message_id, MAX(created_at) AS latest
+    FROM (
+        SELECT message_id, created_at FROM push_engagement
+         WHERE topic = ?1 AND created_at >= ?2
+        UNION ALL
+        SELECT message_id, created_at FROM push_receipts
+         WHERE topic = ?1 AND created_at >= ?2 AND status = 'accepted'
+    )
+    GROUP BY message_id
+),
+eng AS (
+    SELECT message_id,
+           SUM(CASE WHEN event = 'opened' THEN 1 ELSE 0 END) AS opened,
+           SUM(CASE WHEN event = 'dismissed' THEN 1 ELSE 0 END) AS dismissed
+    FROM push_engagement WHERE topic = ?1 GROUP BY message_id
+),
+rec AS (
+    SELECT message_id, COUNT(*) AS accepted
+    FROM push_receipts WHERE topic = ?1 AND status = 'accepted' GROUP BY message_id
+)
+SELECT ids.message_id,
+       COALESCE(eng.opened, 0) AS opened,
+       COALESCE(eng.dismissed, 0) AS dismissed,
+       rec.accepted AS attempted
+FROM ids
+LEFT JOIN eng ON eng.message_id = ids.message_id
+LEFT JOIN rec ON rec.message_id = ids.message_id
+WHERE (?3 IS NULL OR ids.message_id = ?3)
+ORDER BY ids.latest ASC
+LIMIT 500
+"#;
+
+    let stmt = db.prepare(query);
+    let binds: Vec<JsValue> = vec![
+        JsValue::from_str(topic),
+        JsValue::from(since as f64),
+        message_id.map_or(JsValue::NULL, JsValue::from_str),
+    ];
+    let result = stmt.bind(&binds)?.all().await?;
+    let rows: Vec<EngagementRow> = result.results()?;
+    Ok(rows.into_iter().map(|r| r.into()).collect())
+}
+
+/// Opportunistic retention for engagement rows (#66): delete rows older than
+/// 24 hours at the start of a publish to their topic. Same `LIMIT 200` shape
+/// as receipts — a long-neglected topic cannot turn one publish into a scan.
+pub async fn prune_old_push_engagement(db: &D1Database, topic: &str, cutoff: i64) -> Result<()> {
+    let stmt = db.prepare(
+        "DELETE FROM push_engagement
+         WHERE id IN (
+             SELECT id FROM push_engagement WHERE topic = ?1 AND created_at < ?2 LIMIT 200
+         )",
+    );
+    stmt.bind(&[JsValue::from_str(topic), JsValue::from(cutoff as f64)])?
+        .run()
+        .await?;
+    Ok(())
+}
+
 /// One row of the origin push budget (#61). `burst` is a JSON object
 /// `{"head": <unix second>, "buckets": [60 ints]}` (see `budget::Burst`).
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -505,5 +631,78 @@ impl From<PushReceiptRow> for PushReceipt {
             http_status: row.http_status,
             created_at: row.created_at,
         }
+    }
+}
+
+/// Internal row type for the engagement aggregate. `attempted` is the count of
+/// accepted delivery receipts for the message, or NULL when none exists.
+#[derive(serde::Deserialize)]
+struct EngagementRow {
+    message_id: String,
+    opened: i64,
+    dismissed: i64,
+    attempted: Option<i64>,
+}
+
+impl From<EngagementRow> for EngagementMessage {
+    fn from(row: EngagementRow) -> Self {
+        let pending = row
+            .attempted
+            .map(|a| (a - row.opened - row.dismissed).max(0));
+        EngagementMessage {
+            id: row.message_id,
+            opened: row.opened,
+            dismissed: row.dismissed,
+            attempted: row.attempted,
+            pending,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The engagement aggregate maps a D1 row to the public response shape:
+    // `pending` is attempted − opened − dismissed, floored at 0, and both
+    // `attempted` and `pending` are absent when no accepted receipt exists.
+    fn row(message_id: &str, opened: i64, dismissed: i64, attempted: Option<i64>) -> EngagementMessage {
+        EngagementRow {
+            message_id: message_id.to_string(),
+            opened,
+            dismissed,
+            attempted,
+        }
+        .into()
+    }
+
+    #[test]
+    fn engagement_pending_is_attempted_minus_actions_floored_at_zero() {
+        let m = row("a", 2, 5, Some(9));
+        assert_eq!(m.opened, 2);
+        assert_eq!(m.dismissed, 5);
+        assert_eq!(m.attempted, Some(9));
+        assert_eq!(m.pending, Some(2));
+
+        // More actions than attempts (opened can exceed a raced receipt) floors at 0.
+        let m = row("b", 6, 4, Some(8));
+        assert_eq!(m.pending, Some(0));
+    }
+
+    #[test]
+    fn engagement_omits_attempted_and_pending_without_a_receipt() {
+        let m = row("c", 1, 1, None);
+        assert_eq!(m.opened, 1);
+        assert_eq!(m.dismissed, 1);
+        assert_eq!(m.attempted, None);
+        assert_eq!(m.pending, None);
+
+        // Serialization drops the two Option fields (the public API must not
+        // invent a zero that reads as "nobody was subscribed").
+        let json = serde_json::to_value(&m).unwrap();
+        assert!(json.get("attempted").is_none());
+        assert!(json.get("pending").is_none());
+        assert_eq!(json["opened"], 1);
+        assert_eq!(json["dismissed"], 1);
     }
 }

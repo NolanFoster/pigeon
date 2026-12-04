@@ -22,7 +22,10 @@ const vm = require('node:vm');
 const SW_SRC = fs.readFileSync(path.join(__dirname, '..', 'public', 'sw.js'), 'utf8');
 
 function loadSW(overrides = {}) {
-  const calls = { shown: [], openWindows: [], setAudible: [] };
+  const calls = {
+    shown: [], openWindows: [], setAudible: [],
+    fetches: [], queuedEngagement: [], deletedEngagement: [],
+  };
   const listeners = {};
 
   const sandbox = {
@@ -41,6 +44,9 @@ function loadSW(overrides = {}) {
       showNotification: async (title, options) => {
         calls.shown.push({ title, options });
       },
+      pushManager: {
+        getSubscription: async () => ({ endpoint: 'https://fcm.googleapis.com/fcm/send/abc' }),
+      },
     },
     clients: {
       openWindow: async (url) => {
@@ -55,13 +61,19 @@ function loadSW(overrides = {}) {
       delete: async () => {},
       match: async () => null,
     },
-    fetch: async () => { throw new Error('fetch not stubbed'); },
+    fetch: async (url, init) => {
+      calls.fetches.push({ url, init });
+      return { ok: true };
+    },
     Notification: { maxActions: 2 },
     navigator: {},
     PigeonCrypto: {},
     PigeonKeystore: {
       getLastAudibleAt: async () => null,
       setLastAudibleAt: async (ms) => { calls.setAudible.push(ms); },
+      getEngagementPending: async () => [],
+      putEngagementPending: async (topic, id, event) => { calls.queuedEngagement.push({ topic, id, event }); },
+      deleteEngagementPending: async (id) => { calls.deletedEngagement.push(id); },
       ...(overrides.keystore || {}),
     },
     ...(overrides.globals || {}),
@@ -447,4 +459,113 @@ test('showNotificationFor: priority 5 does not re-alert (unique tag, requireInte
   await sandbox.showNotificationFor(message({ priority: 5 }));
   assert.equal(calls.shown[0].options.renotify, undefined);
   assert.equal(calls.shown[0].options.requireInteraction, true);
+});
+
+// ---------------------------------------------------------------------------
+// #66 engagement proof: notificationclick -> opened, notificationclose -> dismissed
+// ---------------------------------------------------------------------------
+
+function fireNotificationEvent(listeners, type, data) {
+  let pending = Promise.resolve();
+  listeners[type]({
+    action: '',
+    notification: {
+      data,
+      close: () => {},
+    },
+    waitUntil: (p) => { pending = p; },
+  });
+  return pending;
+}
+
+test('notificationclick posts opened with id, event and endpoint', async () => {
+  const { calls, listeners } = loadSW();
+  const data = { topic: 'alerts', id: 'msg-1', body: 'disk2', title: 'Backup failed' };
+  await fireNotificationEvent(listeners, 'notificationclick', data);
+
+  const post = calls.fetches.find((f) => String(f.url).endsWith('/alerts/push/engagement'));
+  assert.ok(post, 'engagement POST should be sent');
+  assert.equal(JSON.parse(post.init.body).id, 'msg-1');
+  assert.equal(JSON.parse(post.init.body).event, 'opened');
+  assert.equal(JSON.parse(post.init.body).endpoint, 'https://fcm.googleapis.com/fcm/send/abc');
+  // The click still opens the topic.
+  assert.deepEqual(calls.openWindows, ['/?topic=alerts']);
+});
+
+test('notificationclick reports opened even when openWindow fails', async () => {
+  const { sandbox, calls, listeners } = loadSW({
+    globals: {
+      clients: {
+        openWindow: async () => { throw new Error('no window'); },
+        claim: async () => {},
+      },
+    },
+  });
+  const data = { topic: 'alerts', id: 'msg-1' };
+  await fireNotificationEvent(listeners, 'notificationclick', data);
+  const post = calls.fetches.find((f) => String(f.url).endsWith('/alerts/push/engagement'));
+  assert.ok(post, 'engagement POST should still be sent');
+  assert.equal(JSON.parse(post.init.body).event, 'opened');
+});
+
+test('notificationclose posts dismissed', async () => {
+  const { calls, listeners } = loadSW();
+  const data = { topic: 'alerts', id: 'msg-1', body: 'disk2', title: 'Backup failed' };
+  await fireNotificationEvent(listeners, 'notificationclose', data);
+
+  const post = calls.fetches.find((f) => String(f.url).endsWith('/alerts/push/engagement'));
+  assert.ok(post, 'engagement POST should be sent');
+  assert.equal(JSON.parse(post.init.body).event, 'dismissed');
+  assert.equal(JSON.parse(post.init.body).id, 'msg-1');
+});
+
+test('a failed engagement POST is queued and retried once on the next push', async () => {
+  let fail = true;
+  const pending = [];
+  const { calls, listeners } = loadSW({
+    globals: {
+      fetch: async (url, init) => {
+        calls.fetches.push({ url, init });
+        if (fail) throw new Error('offline');
+        return { ok: true };
+      },
+    },
+    keystore: {
+      getEngagementPending: async () => pending.slice(),
+      putEngagementPending: async (topic, id, event) => { pending.push({ topic, id, event }); },
+      deleteEngagementPending: async (id) => {
+        const i = pending.findIndex((p) => p.id === id);
+        if (i >= 0) pending.splice(i, 1);
+      },
+    },
+  });
+
+  const data = { topic: 'alerts', id: 'msg-1', body: 'disk2', title: 'Backup failed' };
+  // First click: POST fails, so the report is queued in IndexedDB.
+  await fireNotificationEvent(listeners, 'notificationclick', data);
+  assert.equal(pending.length, 1);
+  assert.deepEqual(pending[0], { topic: 'alerts', id: 'msg-1', event: 'opened' });
+  const before = calls.fetches.filter((f) => String(f.url).endsWith('/alerts/push/engagement'));
+  assert.equal(before.length, 1, 'the failed first attempt was made');
+
+  // Next push: the pending report is retried (succeeds) and cleared.
+  fail = false;
+  await firePush(listeners, {
+    web_push: 8030,
+    notification: { title: 'x', body: 'y', silent: false, app_badge: '1' },
+    pigeon: { id: 'msg-2', topic: 'alerts', message: 'y', title: 'x', priority: 3 },
+  });
+
+  const after = calls.fetches.filter((f) => String(f.url).endsWith('/alerts/push/engagement'));
+  assert.equal(after.length, 2, 'exactly one retry POST');
+  assert.equal(JSON.parse(after[1].init.body).id, 'msg-1');
+  assert.equal(JSON.parse(after[1].init.body).event, 'opened');
+  assert.equal(pending.length, 0, 'pending row cleared after the retry');
+});
+
+test('reportEngagement with no topic or id does nothing', async () => {
+  const { sandbox, calls } = loadSW();
+  await sandbox.reportEngagement({}, 'opened');
+  assert.equal(calls.fetches.length, 0);
+  assert.equal(calls.queuedEngagement.length, 0);
 });

@@ -167,6 +167,10 @@ pub async fn handle(mut req: Request, ctx: RouteContext<Context>) -> Result<Resp
     if let Err(e) = db::prune_old_push_receipts(&d1, &topic, now as i64 - 24 * 3600).await {
         console_log!("Receipt retention failed: {:?}", e);
     }
+    // Same opportunistic retention for engagement rows (#66).
+    if let Err(e) = db::prune_old_push_engagement(&d1, &topic, now as i64 - 24 * 3600).await {
+        console_log!("Engagement retention failed: {:?}", e);
+    }
 
     // Broadcast to WebSocket subscribers via Durable Object
     let namespace = ctx.durable_object("TOPIC_ROOM")?;
@@ -254,6 +258,12 @@ pub async fn handle(mut req: Request, ctx: RouteContext<Context>) -> Result<Resp
         resp.headers().set(
             "X-Push-Receipts",
             &format!("/{}/push/receipts?id={}", topic, msg.id),
+        )?;
+        // Engagement is a pointer, not a payload (#66): the rows appear later,
+        // when a person acts on the toast. The publish never blocks on it.
+        resp.headers().set(
+            "X-Push-Engagement",
+            &format!("/{}/push/engagement?id={}", topic, msg.id),
         )?;
     }
     Ok(resp)

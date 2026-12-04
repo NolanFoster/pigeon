@@ -9,7 +9,7 @@
 
 (function (root) {
   const DB_NAME = 'pigeon';
-  const DB_VERSION = 3;
+  const DB_VERSION = 4;
   const STORE_KEYS = 'topic_keys';
   const STORE_MESSAGES = 'topic_messages';
   // Origin-wide audible budget (#50): a single row recording when the last
@@ -18,6 +18,10 @@
   // minute). One row, not per topic — the cooldown is per app, not per topic.
   const STORE_AUDIBLE = 'pigeon_audible';
   const AUDIBLE_KEY = 'lastAudibleAt';
+  // Engagement-report retry queue (#66): a failed opened/dismissed POST is
+  // retried once on the next push / notificationclick. Keyed by message id so
+  // at most one pending row exists per message.
+  const STORE_ENGAGEMENT = 'pigeon_engagement';
 
   function open() {
     return new Promise((resolve, reject) => {
@@ -32,6 +36,9 @@
         }
         if (!db.objectStoreNames.contains(STORE_AUDIBLE)) {
           db.createObjectStore(STORE_AUDIBLE, { keyPath: 'key' });
+        }
+        if (!db.objectStoreNames.contains(STORE_ENGAGEMENT)) {
+          db.createObjectStore(STORE_ENGAGEMENT, { keyPath: 'id' });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -119,9 +126,37 @@
     db.close();
   }
 
+  // Engagement-report retry queue (#66). `event` is opened|dismissed.
+  async function putEngagementPending(topic, id, event) {
+    const db = await open();
+    const tx = db.transaction(STORE_ENGAGEMENT, 'readwrite');
+    tx.objectStore(STORE_ENGAGEMENT).put({ id, topic, event, queuedAt: Date.now() });
+    await txPromise(tx);
+    db.close();
+  }
+
+  async function getEngagementPending() {
+    const db = await open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_ENGAGEMENT, 'readonly');
+      const req = tx.objectStore(STORE_ENGAGEMENT).getAll();
+      req.onsuccess = () => { db.close(); resolve(req.result || []); };
+      req.onerror = () => { db.close(); reject(req.error); };
+    });
+  }
+
+  async function deleteEngagementPending(id) {
+    const db = await open();
+    const tx = db.transaction(STORE_ENGAGEMENT, 'readwrite');
+    tx.objectStore(STORE_ENGAGEMENT).delete(id);
+    await txPromise(tx);
+    db.close();
+  }
+
   root.PigeonKeystore = {
     putTopicKey, getTopicKey, deleteTopicKey,
     putTopicMessages, getTopicMessages, deleteTopicMessages,
     getLastAudibleAt, setLastAudibleAt,
+    putEngagementPending, getEngagementPending, deleteEngagementPending,
   };
 })(typeof self !== 'undefined' ? self : window);

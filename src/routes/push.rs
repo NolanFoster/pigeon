@@ -2,7 +2,8 @@ use worker::*;
 
 use crate::db;
 use crate::models::{
-    validate_push_endpoint, validate_topic, PushSubscriptionRequest, PushUnsubscribeRequest,
+    sha256_hex, validate_push_endpoint, validate_topic, EngagementRequest, PushSubscriptionRequest,
+    PushUnsubscribeRequest,
 };
 
 pub async fn vapid_key(_req: Request, ctx: RouteContext<Context>) -> Result<Response> {
@@ -224,4 +225,111 @@ pub async fn budget(_req: Request, ctx: RouteContext<Context>) -> Result<Respons
         "paused_until": s.paused_until,
         "warn": s.warn,
     }))
+}
+
+/// Per-topic engagement insert cap (#66). A flood of engagement reports must
+/// not turn D1 into a log sink. 30 inserts/minute/topic is the ceiling; the
+/// (message_id, endpoint_hash) UNIQUE key already collapses every device to one
+/// row, so the cap is about report volume, not storage.
+const MAX_ENGAGEMENT_PER_MINUTE: u32 = 30;
+const ENGAGEMENT_BODY_MAX_BYTES: usize = 1024;
+
+/// POST /:topic/push/engagement (#66). Unauthenticated, like publish: knowing
+/// the topic is the credential. The service worker reports `opened`
+/// (notificationclick) or `dismissed` (notificationclose). The endpoint is a
+/// capability credential — it is hashed and dropped before any log line or row.
+pub async fn engagement_post(mut req: Request, ctx: RouteContext<Context>) -> Result<Response> {
+    let topic = ctx.param("topic").unwrap().to_string();
+    validate_topic(&topic)?;
+
+    // The only fields read are id, event, endpoint. Reject a body over 1 KB
+    // before parsing, so an oversized POST is refused rather than discarded.
+    let body = req.text().await?;
+    if body.len() > ENGAGEMENT_BODY_MAX_BYTES {
+        return Response::error("body too large", 400);
+    }
+    let engagement: EngagementRequest = serde_json::from_str(&body)
+        .map_err(|_| worker::Error::RustError("invalid engagement body".into()))?;
+
+    if engagement.event != "opened" && engagement.event != "dismissed" {
+        return Response::error("event invalid", 400);
+    }
+    if engagement.id.is_empty() || engagement.id.len() > 128 {
+        return Response::error("id invalid", 400);
+    }
+    // A missing/empty endpoint is a 400, not a row with an empty hash — empty
+    // hashes would collapse every device into one.
+    if engagement.endpoint.is_empty() || engagement.endpoint.len() > 512 {
+        return Response::error("endpoint invalid", 400);
+    }
+
+    let d1 = ctx.env.d1("DB")?;
+    let now = (Date::now().as_millis() / 1000) as i64;
+
+    // `id` must be a message that exists on this topic: unknown id is 404, not
+    // an insert — a topic must not become a place to write arbitrary rows.
+    if db::get_message(&d1, &topic, &engagement.id)
+        .await?
+        .is_none()
+    {
+        return Response::error("not found", 404);
+    }
+
+    // Rate cap on report volume (30/minute/topic), keyed on recent rows — the
+    // same 24-hour-bounded window the table already lives in.
+    let recent = db::count_engagement_since(&d1, &topic, now - 60).await?;
+    if recent >= MAX_ENGAGEMENT_PER_MINUTE {
+        return Response::error("Too Many Requests", 429);
+    }
+
+    db::insert_engagement(
+        &d1,
+        &engagement.id,
+        &topic,
+        &sha256_hex(&engagement.endpoint),
+        &engagement.event,
+        now,
+    )
+    .await?;
+
+    Response::from_json(&serde_json::json!({ "ok": true }))
+}
+
+/// GET /:topic/push/engagement?since=<unix>&id=<message id> (#66). Aggregate,
+/// never per endpoint: opened / dismissed counts, plus `attempted` (accepted
+/// delivery receipts from #56) and `pending` (attempted − opened − dismissed,
+/// floored at 0) when a receipt exists. Same capability-URL model as receipts:
+/// knowing the topic is the credential, and no endpoint or hash is returned.
+pub async fn engagement_get(req: Request, ctx: RouteContext<Context>) -> Result<Response> {
+    let topic = ctx.param("topic").unwrap().to_string();
+    validate_topic(&topic)?;
+
+    let url = req.url()?;
+    let since_raw = url
+        .query_pairs()
+        .find(|(k, _)| k == "since")
+        .map(|(_, v)| v);
+    let id = url
+        .query_pairs()
+        .find(|(k, _)| k == "id")
+        .map(|(_, v)| v);
+
+    let now = (Date::now().as_millis() / 1000) as i64;
+    let since = match since_raw {
+        Some(v) => {
+            let n = v.parse::<i64>().map_err(|_| {
+                worker::Error::RustError("since must be a unix timestamp".into())
+            })?;
+            // Engagement is an operational signal, not an archive.
+            if n < now - 24 * 3600 {
+                return Response::error("since is older than 24 hours", 400);
+            }
+            n
+        }
+        None => return Response::error("since is required", 400),
+    };
+
+    let d1 = ctx.env.d1("DB")?;
+    let messages = db::get_push_engagement(&d1, &topic, since, id.as_deref()).await?;
+    Response::from_json(&serde_json::json!({ "messages": messages }))
 }

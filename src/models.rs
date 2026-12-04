@@ -109,20 +109,25 @@ pub fn network_prefix(ip: &str) -> Option<String> {
     }
 }
 
+/// sha256 of an arbitrary UTF-8 string, hex-encoded (64 chars). Used for every
+/// credential hash we persist — endpoint_hash (receipts, engagement) and
+/// prefix_hash (per-network slot cap) — so a raw credential never reaches D1.
+pub fn sha256_hex(s: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(s.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        hex.push_str(&format!("{:02x}", b));
+    }
+    hex
+}
+
 /// sha256 of the network prefix, hex-encoded. Only this hash is stored in D1 —
 /// never the raw address and never the endpoint — same rule as `endpoint_hash`
 /// on receipts. The hash is a credential, not a log: no API returns it.
 pub fn prefix_hash(ip: &str) -> Option<String> {
-    network_prefix(ip).map(|p| {
-        let mut hasher = Sha256::new();
-        hasher.update(p.as_bytes());
-        let digest = hasher.finalize();
-        let mut hex = String::with_capacity(64);
-        for b in digest {
-            hex.push_str(&format!("{:02x}", b));
-        }
-        hex
-    })
+    network_prefix(ip).map(|p| sha256_hex(&p))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -196,6 +201,31 @@ pub struct PushUnsubscribeRequest {
     pub endpoint: String,
 }
 
+/// The JSON body the service worker POSTs to `/:topic/push/engagement` (#66).
+/// `event` is exactly `opened` or `dismissed`; `endpoint` is the browser's
+/// PushSubscription endpoint, hashed on the way in (never stored raw).
+#[derive(Debug, Deserialize)]
+pub struct EngagementRequest {
+    pub id: String,
+    pub event: String,
+    pub endpoint: String,
+}
+
+/// One message row of `GET /:topic/push/engagement`. Aggregate only — never a
+/// per-endpoint breakdown, and never an endpoint or hash. `attempted`/`pending`
+/// are omitted entirely when no accepted delivery receipt exists for the
+/// message (zero would read as "nobody was subscribed").
+#[derive(Debug, Clone, Serialize)]
+pub struct EngagementMessage {
+    pub id: String,
+    pub opened: i64,
+    pub dismissed: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempted: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending: Option<i64>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,6 +296,16 @@ mod tests {
         assert_ne!(h, prefix_hash("2001:db8:1:3::1").unwrap());
         assert!(!h.contains("2001"), "the hash must not embed the address");
         assert_eq!(prefix_hash("garbage"), None);
+    }
+
+    #[test]
+    fn sha256_hex_is_stable_hex_and_never_embeds_input() {
+        let h = sha256_hex("https://fcm.googleapis.com/fcm/send/abc");
+        assert_eq!(h.len(), 64);
+        assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(h, sha256_hex("https://fcm.googleapis.com/fcm/send/abc"));
+        assert_ne!(h, sha256_hex("https://fcm.googleapis.com/fcm/send/abd"));
+        assert!(!h.contains("fcm"), "the hash must not embed the endpoint");
     }
 
     #[test]
