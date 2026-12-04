@@ -1803,6 +1803,17 @@ function buildCard(msg, ctx) {
     // Keep an explicitly empty alt for purely decorative images without one.
     img.alt = typeof msg.imageAlt === 'string' ? msg.imageAlt : (msg.title || '');
     img.loading = 'lazy';
+    // Reserve the 16:9 slot inline rather than relying on the stylesheet's
+    // `.msg-image img` rule alone. A replaced <img> reports a computed
+    // `aspect-ratio` of `auto` whenever its width resolves to auto, so a
+    // late-applied (or momentarily missing) stylesheet would otherwise let the
+    // card collapse and shift the list under the reader's cursor — the exact
+    // layout shift the CSS rule exists to prevent. The stylesheet keeps the
+    // full presentation (max-height, object-fit, radius, background); these
+    // three properties only guarantee the reserved space.
+    img.style.width = '100%';
+    img.style.height = 'auto';
+    img.style.aspectRatio = '16 / 9';
     wrap.appendChild(img);
     card.appendChild(wrap);
   }
