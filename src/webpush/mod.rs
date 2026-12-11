@@ -56,7 +56,7 @@ pub async fn prepare_subscriptions(
     let mut valid = Vec::with_capacity(subscriptions.len());
     for sub in subscriptions {
         if validate_push_endpoint(&sub.endpoint).is_err() {
-            console_log!("Skipping push to non-allowlisted endpoint {}", &sub.endpoint);
+            console_log!("Skipping push to non-allowlisted endpoint {}", endpoint_log(&sub.endpoint));
             if let Err(e) = db::delete_push_subscription(&db, topic, &sub.endpoint).await {
                 console_log!("Failed to delete bad subscription: {:?}", e);
             }
@@ -239,7 +239,7 @@ async fn deliver_one(
             } else {
                 console_log!(
                     "Push payload too large for {}; retrying with generic payload",
-                    &sub.endpoint
+                    endpoint_log(&sub.endpoint)
                 );
                 let generic = generic_retry_payload(msg);
                 match send_single_push(
@@ -332,6 +332,13 @@ fn endpoint_hash(endpoint: &str) -> String {
     sha256_hex(endpoint)
 }
 
+/// First 12 hex chars of the endpoint's sha256, for fan-out log lines. The
+/// endpoint itself is a capability credential and must never be logged (#70,
+/// same sentence as receipts #56); a short prefix is enough to correlate lines.
+fn endpoint_log(endpoint: &str) -> String {
+    endpoint_hash(endpoint).chars().take(12).collect()
+}
+
 async fn write_receipt(
     db: &worker::D1Database,
     msg: &Message,
@@ -363,14 +370,14 @@ async fn handle_push_error(
 ) {
     match &err {
         PushError::Gone | PushError::NotFound => {
-            console_log!("Removing expired push subscription for {}", sub.endpoint);
+            console_log!("Removing expired push subscription for {}", endpoint_log(&sub.endpoint));
             if let Err(e) = db::delete_push_subscription(db, &msg.topic, &sub.endpoint).await {
                 console_log!("Failed to delete expired subscription: {:?}", e);
             }
         }
         PushError::PayloadTooLarge => {
             // Shouldn't happen (the generic payload fits), but never prune on size.
-            console_log!("Web Push payload still too large for {}", sub.endpoint);
+            console_log!("Web Push payload still too large for {}", endpoint_log(&sub.endpoint));
         }
         PushError::HttpStatus(s) => {
             if *s == 401 || *s == 403 {
@@ -378,19 +385,19 @@ async fn handle_push_error(
                 // endpoint is dead — never prune. Until #55 grows a `stale-key`
                 // status this stays `rejected`; log the word so rotation failures
                 // are visible.
-                console_log!("stale-key: Web Push rejected {} with status {}", sub.endpoint, s);
+                console_log!("stale-key: Web Push rejected {} with status {}", endpoint_log(&sub.endpoint), s);
             } else {
-                console_log!("Web Push failed for {} with status {}", sub.endpoint, s);
+                console_log!("Web Push failed for {} with status {}", endpoint_log(&sub.endpoint), s);
             }
         }
         PushError::Worker(e) => {
-            console_log!("Web Push error for {}: {:?}", sub.endpoint, e);
+            console_log!("Web Push error for {}: {:?}", endpoint_log(&sub.endpoint), e);
         }
         PushError::Timeout => {
             // The per-endpoint clock fired and we aborted the fetch. The row
             // stays; only 410/404 prune. The receipt below is "timeout" with no
             // http_status.
-            console_log!("Web Push timed out for {}", sub.endpoint);
+            console_log!("Web Push timed out for {}", endpoint_log(&sub.endpoint));
         }
     }
 
@@ -704,6 +711,11 @@ async fn send_single_push(
     let mut init = RequestInit::new();
     init.with_method(Method::Post)
         .with_headers(headers)
+        // #70: never follow a push-service redirect. A 3xx the allowlist never
+        // saw is a second POST to an unchecked host carrying the VAPID header.
+        // `manual` hands the redirect back as a response; `error` is wrong here
+        // — it throws before the POST on compatibility_date 2024-12-01.
+        .with_redirect(RequestRedirect::Manual)
         .with_body(Some(JsValue::from(body)));
 
     let req = Request::new_with_init(endpoint, &init).map_err(PushError::Worker)?;
@@ -745,6 +757,14 @@ async fn send_single_push(
     if status == 404 {
         let _ = resp.text().await;
         return Err(PushError::NotFound);
+    }
+    // Redirect mode is `manual` (#70): a 3xx comes back un-followed. Reject it
+    // with the 3xx as the receipt's http_status, do not read `Location`, do not
+    // issue a second fetch, and do not prune (this is not a 410/404) — the
+    // message stays in D1 and poll still works.
+    if (300..400).contains(&status) {
+        let _ = resp.text().await;
+        return Err(PushError::HttpStatus(status));
     }
     if status >= 400 {
         let body = resp.text().await.unwrap_or_default();
@@ -1014,5 +1034,27 @@ mod tests {
         assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
         assert_eq!(h, endpoint_hash(endpoint));
         assert_ne!(h, endpoint_hash("https://fcm.googleapis.com/fcm/send/def"));
+    }
+
+    #[test]
+    fn endpoint_log_is_a_short_hash_prefix_never_the_endpoint() {
+        let endpoint = "https://fcm.googleapis.com/fcm/send/abc";
+        let p = endpoint_log(endpoint);
+        assert_eq!(p.len(), 12);
+        assert!(p.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(!p.contains("fcm"), "the log prefix must not embed the endpoint");
+        assert_eq!(p, endpoint_hash(endpoint)[..12]);
+    }
+
+    #[test]
+    fn redirect_status_is_rejected_with_the_3xx_http_status() {
+        // #70: a push-service 3xx is not followed; it is a `rejected` receipt
+        // carrying the 3xx as http_status, and it must never prune the row.
+        assert_eq!(receipt_status(&PushError::HttpStatus(301)), "rejected");
+        assert_eq!(receipt_status(&PushError::HttpStatus(302)), "rejected");
+        assert_eq!(receipt_status(&PushError::HttpStatus(307)), "rejected");
+        assert_eq!(receipt_status(&PushError::HttpStatus(308)), "rejected");
+        assert_eq!(error_http_status(&PushError::HttpStatus(302)), Some(302));
+        assert_eq!(error_http_status(&PushError::HttpStatus(307)), Some(307));
     }
 }
