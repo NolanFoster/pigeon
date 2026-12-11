@@ -56,10 +56,31 @@ pub fn validate_push_endpoint(endpoint: &str) -> Result<()> {
     if url.scheme() != "https" {
         return Err(Error::RustError("push endpoint must be https".into()));
     }
+    // The stored row is the URL we will POST (#70). Anything that would make
+    // the fan-out touch a host the subscribe-time check did not see is rejected
+    // here: userinfo, an explicit non-443 port, and an IP-literal host (push
+    // services are named hosts, never bare addresses).
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(Error::RustError(
+            "push endpoint must not contain userinfo".into(),
+        ));
+    }
+    if let Some(port) = url.port() {
+        if port != 443 {
+            return Err(Error::RustError(
+                "push endpoint port must be 443".into(),
+            ));
+        }
+    }
     let host = match url.host_str() {
         Some(h) => h.to_ascii_lowercase(),
         None => return Err(Error::RustError("push endpoint has no host".into())),
     };
+    if host.parse::<std::net::IpAddr>().is_ok() {
+        return Err(Error::RustError(
+            "push endpoint host must be a name, not an address".into(),
+        ));
+    }
     let allowed = PUSH_HOST_SUFFIXES.iter().any(|s| {
         if let Some(stripped) = s.strip_prefix('.') {
             // Suffix match — allow any subdomain.
@@ -316,5 +337,35 @@ mod tests {
         assert!(!is_apple_push_endpoint("https://fcm.googleapis.com/fcm/send/abc"));
         assert!(!is_apple_push_endpoint("https://updates.push.services.mozilla.com/wpush/v2/abc"));
         assert!(!is_apple_push_endpoint("not a url"));
+    }
+
+    #[test]
+    fn validate_push_endpoint_accepts_named_push_hosts() {
+        assert!(validate_push_endpoint("https://fcm.googleapis.com/fcm/send/x").is_ok());
+        assert!(validate_push_endpoint("https://updates.push.services.mozilla.com/wpush/v2/x").is_ok());
+        assert!(validate_push_endpoint("https://web.push.apple.com/QPabcdef").is_ok());
+    }
+
+    #[test]
+    fn validate_push_endpoint_rejects_userinfo_port_and_ip_literal() {
+        // Userinfo turns the endpoint into a second credential we would POST.
+        assert!(validate_push_endpoint("https://user@fcm.googleapis.com/fcm/send/x").is_err());
+        assert!(validate_push_endpoint("https://user:pass@fcm.googleapis.com/fcm/send/x").is_err());
+        // A non-443 port is not the URL the allowlist checked.
+        assert!(validate_push_endpoint("https://fcm.googleapis.com:8443/fcm/send/x").is_err());
+        // Explicit :443 is fine.
+        assert!(validate_push_endpoint("https://fcm.googleapis.com:443/fcm/send/x").is_ok());
+        // An IP literal is never on the allowlist, even if DNS later points at it.
+        assert!(validate_push_endpoint("https://127.0.0.1/fcm/send/x").is_err());
+        assert!(validate_push_endpoint("https://[::1]/fcm/send/x").is_err());
+    }
+
+    #[test]
+    fn validate_push_endpoint_matches_parsed_host_not_substring() {
+        // A query string that embeds a trusted host must not pass: the check is
+        // on the parsed host, not a raw-string suffix (the bug ntfy just fixed).
+        assert!(validate_push_endpoint("https://attacker.example/?x=fcm.googleapis.com").is_err());
+        // The same trick against the host label itself.
+        assert!(validate_push_endpoint("https://fcm.googleapis.com.attacker.example/fcm/send/x").is_err());
     }
 }
