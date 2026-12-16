@@ -39,7 +39,13 @@ const state = {
 async function apiFetch(url, opts) {
   const res = await fetch(url, opts);
   if (!res.ok) {
-    throw new Error(`${(opts && opts.method) || 'GET'} ${url} failed with HTTP ${res.status}`);
+    // Carry the server's reason: a bare status cannot be told apart from
+    // the toast alone (e.g. which push-endpoint check a subscribe failed).
+    const detail = (await res.text().catch(() => '')).trim().slice(0, 200);
+    const err = new Error(`${(opts && opts.method) || 'GET'} ${url} failed with HTTP ${res.status}${detail ? `: ${detail}` : ''}`);
+    err.status = res.status;
+    err.detail = detail;
+    throw err;
   }
   return res;
 }
@@ -2835,7 +2841,8 @@ async function registerPushForTopic(topic, subscription) {
     dropPendingUnsub({ topic, endpoint: subscription.endpoint });
   } catch (err) {
     console.error(`Push registration failed for topic ${topic}:`, err);
-    toastError(`Push notifications couldn't be enabled for ${topic}.`, {
+    const reason = err && err.detail ? ` (${err.detail})` : '';
+    toastError(`Push notifications couldn't be enabled for ${topic}${reason}.`, {
       actionLabel: 'Retry',
       onAction: () => registerPushForTopic(topic, subscription),
     });

@@ -1,7 +1,7 @@
 /* global PigeonCrypto, PigeonKeystore */
 importScripts('/keystore.js', '/crypto.js');
 
-const CACHE_NAME = 'pigeon-v9';
+const CACHE_NAME = 'pigeon-v10';
 // The editor bundle, its stylesheets and the icons were previously missing, so
 // an offline launch rendered without a compose box.
 const STATIC_ASSETS = [
