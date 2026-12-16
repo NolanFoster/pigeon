@@ -2999,13 +2999,20 @@ async function enablePush() {
     }
 
     const reg = await navigator.serviceWorker.ready;
-    const vapidKeyResponse = await apiFetch('/vapid-key');
-    const vapidKey = await vapidKeyResponse.text();
-
-    const subscription = await reg.pushManager.subscribe({
-      userVisibleOnly: true,
-      applicationServerKey: urlBase64ToUint8Array(vapidKey),
-    });
+    // A subscription left from earlier (push turned off, or made before a
+    // VAPID rotation) blocks a new one: Chrome rejects subscribe() with
+    // InvalidStateError when the existing one used a different key. Reuse it
+    // when its key is current, replace it when not.
+    const existing = await reg.pushManager.getSubscription();
+    let subscription;
+    if (existing) {
+      subscription = await resubscribeIfKeyRotated(reg, existing);
+    } else {
+      subscription = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: await fetchVapidKeyBytes(),
+      });
+    }
 
     state.pushSubscription = subscription;
     // Record intent before the first registration, so a registration that
@@ -3021,7 +3028,12 @@ async function enablePush() {
     showToast('Push notifications enabled.', { tone: 'success' });
   } catch (err) {
     console.error('Push subscription failed:', err);
-    toastError("Couldn't enable push notifications.", {
+    // Name the browser's reason: "Couldn't enable" alone cannot be told apart
+    // from a blocked permission, a missing push service or a key conflict.
+    const reason = err && (err.name || err.message)
+      ? ` (${[err.name, err.message].filter(Boolean).join(': ').slice(0, 160)})`
+      : '';
+    toastError(`Couldn't enable push notifications${reason}.`, {
       actionLabel: 'Retry',
       onAction: () => enablePush(),
     });
