@@ -5,6 +5,7 @@
   "description": "Frontend linting for Pigeon",
   "scripts": {
     "lint": "eslint public/*.js && htmlhint public/*.html",
+    "deploy": "wrangler d1 migrations apply DB --remote && wrangler deploy",
     "test:e2e": "playwright test",
     "test:unit": "node --test tests/sw_notification.test.js"
   },

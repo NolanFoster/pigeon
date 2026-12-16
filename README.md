@@ -320,7 +320,7 @@ browser is always handed the key the worker will actually sign with. To rotate:
 
 ```bash
 npx wrangler secret put VAPID_PRIVATE_KEY   # paste the new base64url private key
-npx wrangler deploy
+npm run deploy
 ```
 
 The next time each subscribed browser opens Pigeon it compares its stored
@@ -336,8 +336,14 @@ only a local-dev fallback when the secret is absent.
 6. **Deploy:**
 
    ```bash
-   npx wrangler deploy
+   npm run deploy
    ```
+
+   This applies any pending D1 migrations to the remote database and then runs
+   `wrangler deploy`, so new code never goes live against an old schema. If you
+   deploy with Cloudflare Workers Builds (git integration), set the project's
+   **Deploy command** to `npm run deploy` under *Settings → Build* — the default
+   `npx wrangler deploy` skips migrations.
 
 ### Local Development
 
