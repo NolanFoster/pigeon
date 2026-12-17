@@ -664,12 +664,14 @@ button {
   display: flex;
   align-items: center;
   gap: 0.15rem;
+  flex: 1;
   min-width: 0;
 }
 
 .msg-title {
   font-size: 1rem;
   font-weight: 500;
+  flex: 1;
   min-width: 0;
 }
 
