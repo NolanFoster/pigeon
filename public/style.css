@@ -159,6 +159,10 @@ code, pre {
     max(1rem, env(safe-area-inset-left));
 }
 
+body.compose-open .container {
+  padding-bottom: max(var(--compose-drawer-clearance, 520px), calc(4.5rem + env(safe-area-inset-bottom)));
+}
+
 .offline-history-notice {
   margin-right: auto;
   color: var(--color-text-secondary);

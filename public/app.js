@@ -2572,6 +2572,7 @@ function editMessage(id) {
   // Editing and replying both drive the one composer; an edit keeps the
   // message's own thread, so a pending reply is dropped rather than applied.
   if (state.replyingTo) cancelReply({ restoreFocus: false });
+  state.composeOpen = false;
   state.editing = { id: msg.id, topic: msg.topic };
   composeTitle.value = msg.title || '';
   if (composeTags) composeTags.value = msg.tags || '';
@@ -2677,6 +2678,17 @@ function goToParent(replyId) {
   setTimeout(() => card.classList.remove('is-highlighted'), 1600);
 }
 
+function scrollCardAboveDrawer(id) {
+  const card = messageEls.get(currentIdFor(id));
+  if (!card || !composeEl) return;
+  const drawerTop = window.innerHeight - composeEl.offsetHeight;
+  const rect = card.getBoundingClientRect();
+  if (rect.top < 12 || rect.bottom > drawerTop - 16) {
+    const targetY = Math.max(0, window.scrollY + rect.top - 16);
+    window.scrollTo({ top: targetY, behavior: 'instant' });
+  }
+}
+
 function replyToMessage(id) {
   const topic = state.activeTopic;
   const msg = (state.messages[topic] || []).find(m => m.id === id);
@@ -2689,6 +2701,7 @@ function replyToMessage(id) {
   if (composeReplyBanner) composeReplyBanner.hidden = false;
   syncComposeVisibility();
   focusEditor();
+  scrollCardAboveDrawer(id);
   announce(`Replying to ${label}. Press Escape to cancel.`);
 }
 
@@ -2735,6 +2748,15 @@ function syncComposeVisibility() {
     composeEl.classList.toggle('is-open', isDrawerOpen);
     composeEl.classList.toggle('is-inline-edit', isEditing);
     composeEl.inert = !isVisible;
+  }
+  document.body.classList.toggle('compose-open', isDrawerOpen);
+  if (composeEl && isDrawerOpen) {
+    const drawerHeight = composeEl.offsetHeight;
+    if (drawerHeight > 0) {
+      document.documentElement.style.setProperty('--compose-drawer-clearance', `${Math.ceil(drawerHeight + 24)}px`);
+    }
+  } else {
+    document.documentElement.style.removeProperty('--compose-drawer-clearance');
   }
   if (composeDrawerTitle) {
     composeDrawerTitle.textContent = state.replyingTo ? 'Reply' : 'New message';
