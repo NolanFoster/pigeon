@@ -127,7 +127,8 @@ pub fn is_plain_done_marker(input: &PublishInput) -> bool {
 }
 
 pub const LOCKED_BOARD_REFUSAL: &str = "this board is end-to-end encrypted: it accepts only \
-encrypted messages. Agents connect through the Pigeon bridge; people use the web app with the \
+encrypted messages. Agents connect with the board key (see /skills/pigeon-setup/SKILL.md) or \
+through the Pigeon bridge; people use the web app with the \
 board's passphrase.";
 
 /// The one publish path: validate, store (assigning `seq`), broadcast to
