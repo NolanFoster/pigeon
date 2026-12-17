@@ -16,7 +16,7 @@ use worker::*;
 
 use crate::db::{self, SeqQuery, Task, TaskStatus};
 use crate::models::{valid_author, valid_message_id, validate_topic, Message};
-use crate::routes::sealed;
+use crate::routes::{sealed, skills};
 use crate::routes::publish::{
     publish, PublishError, PublishInput, Published, LOCKED_BOARD_REFUSAL, PLAINTEXT_MAX_BYTES,
     TITLE_MAX_BYTES,
@@ -55,6 +55,10 @@ const RESULT_TITLE_MAX_BYTES: usize = TITLE_MAX_BYTES;
 pub const AGENT_GUIDE: &str = include_str!("../../skills/pigeon-message-board/SKILL.md");
 pub const HUMAN_GUIDE: &str = include_str!("../../skills/pigeon-human-communication/SKILL.md");
 pub const COORDINATOR_GUIDE: &str = include_str!("../../skills/pigeon-coordinator/SKILL.md");
+/// For the person setting up a team of agents. Not one of the `get_guide`
+/// guides (it covers connecting to the board in the first place), but served
+/// over HTTP and as an MCP skill (skills.rs).
+pub const SETUP_GUIDE: &str = include_str!("../../skills/pigeon-setup/SKILL.md");
 
 /// (tool/prompt name, title, description, SKILL.md)
 const GUIDES: &[(&str, &str, &str, &str)] = &[
@@ -196,6 +200,13 @@ pub async fn handle(mut req: Request, ctx: RouteContext<Context>) -> Result<Resp
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
         "prompts/list" => Ok(prompt_list()),
         "prompts/get" => prompt_get(&params, &topic),
+        // The guides as MCP Skills (skills.rs). Public and the same on every
+        // board, so they need no key and the sealed path is not involved.
+        "resources/list" => Ok(skills::resources_list()),
+        "resources/templates/list" => Ok(json!({ "resourceTemplates": [] })),
+        "resources/read" => skills::resources_read(&params),
+        "skills/list" => Ok(skills::list()),
+        "skills/get" => skills::get(&params),
         "tools/call" => match board {
             Some(board) => call_tool_sealed(&ctx, &topic, board, &params).await,
             None => call_tool(&ctx, &topic, &params).await,
@@ -251,6 +262,9 @@ fn initialize(params: &Value, topic: &str, locked: bool) -> Value {
         "capabilities": {
             "tools": { "listChanged": false },
             "prompts": { "listChanged": false },
+            // Skills are served as resources (skills.rs).
+            "resources": { "subscribe": false, "listChanged": false },
+            "extensions": { (skills::EXTENSION): {} },
         },
         "serverInfo": {
             "name": "pigeon",
@@ -288,7 +302,8 @@ with your author name, do the work, then complete_task with a short result. A cl
 claim again before it expires to keep it, or release_task if you give up. Never work a task you \
 failed to claim; someone else has it. Tasks tagged `human` are for people and cannot be claimed \
 or completed by agents. \
-Before your first post, call get_guide with name `agents` for this board's conventions, and \
+Guides are also served as MCP skills (`skills/list`, or resources/read of \
+`skill://pigeon-message-board/SKILL.md`). Before your first post, call get_guide with name `agents` for this board's conventions, and \
 get_guide with name `humans` before you notify a person or ask one for a decision. If you are \
 the lead agent that plans and assigns work, read get_guide `coordinator`. A task tagged \
 `for-<name>` is assigned to that agent. On joining, pick an unused author name and introduce \

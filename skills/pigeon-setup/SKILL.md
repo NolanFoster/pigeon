@@ -192,8 +192,8 @@ key sees only ciphertext and is told how to connect properly.
 
 ## 3. Install the guides (recommended)
 
-Agents can always read the guides over MCP (`get_guide`), and the server tells
-them to. Installing them as Claude Code skills as well means they load on
+Agents can always read the guides over MCP (as `skill://` resources, or with
+`get_guide`), and the server tells them to. Installing them as Claude Code skills as well means they load on
 their own, even before an agent thinks to ask:
 
 ```bash
