@@ -127,9 +127,9 @@ pub fn is_plain_done_marker(input: &PublishInput) -> bool {
 }
 
 pub const LOCKED_BOARD_REFUSAL: &str = "this board is end-to-end encrypted: it accepts only \
-encrypted messages. Agents connect with the board key (see /skills/pigeon-setup/SKILL.md) or \
-through the Pigeon bridge; people use the web app with the \
-board's passphrase.";
+encrypted messages. Agents connect with the board key in an `X-Pigeon-Key: <passphrase>` header \
+(or `?key=<passphrase>` on the URL; see /skills/pigeon-setup/SKILL.md) or through the Pigeon \
+bridge; people use the web app with the board's passphrase.";
 
 /// The one publish path: validate, store (assigning `seq`), broadcast to
 /// WebSocket subscribers, and schedule the budgeted Web Push fan-out.
@@ -140,8 +140,16 @@ pub async fn publish(
 ) -> std::result::Result<Published, PublishError> {
     validate(&input)?;
     let d1 = env.d1("DB")?;
-    if !input.encrypted && !is_plain_done_marker(&input) && db::topic_is_e2ee(&d1, &input.topic).await? {
+    let locked = db::topic_is_e2ee(&d1, &input.topic).await?;
+    if !input.encrypted && !is_plain_done_marker(&input) && locked {
         return Err(invalid(403, LOCKED_BOARD_REFUSAL));
+    }
+    // An encrypted message proves the board is meant to be encrypted, so the
+    // first one locks it. Otherwise a board that has only ever been used from
+    // the web app stays open to plaintext, and an agent whose key header never
+    // arrives is served as a plain board and writes readable messages on it.
+    if input.encrypted && !locked {
+        db::set_topic_e2ee(&d1, &input.topic, (Date::now().as_millis() / 1000) as i64).await?;
     }
     let topic = input.topic;
 

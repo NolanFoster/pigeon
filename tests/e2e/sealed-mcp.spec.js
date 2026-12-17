@@ -269,6 +269,7 @@ test('the web app copies a config that connects an agent, with no terminal', asy
   await page.locator('#connect-agent-btn').click();
   await expect(page.locator('#app-dialog')).toContainText('Anyone who has it can read and write');
   await page.locator('#app-dialog-confirm').click();
+  await expect(page.getByText('Agent config copied')).toBeVisible();
   const config = JSON.parse(await page.evaluate(() => navigator.clipboard.readText()));
   const server = config.mcpServers.pigeon;
   expect(server.type).toBe('http');
@@ -276,10 +277,54 @@ test('the web app copies a config that connects an agent, with no terminal', asy
 
   // The copied URL and header are all a hosted agent needs.
   const passphrase = new URLSearchParams(new URL(link).hash.slice(1)).get('k');
-  expect(server.headers.Authorization).toBe(`Bearer ${passphrase}`);
-  const agent = remote(request, baseURL, topic, server.headers.Authorization.replace(/^Bearer /, ''));
+  expect(server.headers).toEqual({ 'X-Pigeon-Key': passphrase });
+  const agent = remote(request, baseURL, topic, server.headers['X-Pigeon-Key']);
   const page1 = await agent.ok('read_messages', {});
   expect(page1.messages.map((m) => m.body)).toEqual(['already here']);
+});
+
+// What a keyless agent sees on a board: its instructions say so once it is locked.
+async function lockedInstructions(request, baseURL, topic) {
+  const init = await remote(request, baseURL, topic).call('initialize', { protocolVersion: '2025-06-18', capabilities: {} });
+  return init.body.result.instructions.includes('end-to-end encrypted');
+}
+
+test('the first encrypted message locks the board, so a keyless agent is refused', async ({ request, baseURL }) => {
+  const { topic } = boardLink(baseURL);
+  expect(await lockedInstructions(request, baseURL, topic)).toBe(false);
+
+  // What the web app posts: an envelope, no keyed MCP request involved.
+  const envelope = JSON.stringify({ v: 1, alg: 'A256GCM-PBKDF2', kdf: { salt: 'AAAAAAAAAAAAAAAAAAAAAA', iter: 1000 }, iv: 'AAAAAAAAAAAAAAAA', ct: 'AAAAAAAAAAAAAAAAAAAAAA' });
+  const posted = await request.post(`${baseURL}/${topic}`, {
+    headers: { 'Content-Type': 'application/vnd.pigeon.e2ee+json', 'X-Encrypted': '1' },
+    data: envelope,
+  });
+  expect(posted.status(), await posted.text()).toBeLessThan(300);
+  expect(await lockedInstructions(request, baseURL, topic)).toBe(true);
+
+  // An agent whose key never arrives is refused rather than served as a plain board.
+  const keyless = await remote(request, baseURL, topic).call('tools/call', { name: 'post_message', arguments: { body: 'readable by anyone', author: 'a' } });
+  expect(keyless.body.result.isError).toBe(true);
+  expect(keyless.body.result.content[0].text).toContain('X-Pigeon-Key');
+  expect(await rawBoard(request, baseURL, topic)).not.toContain('readable by anyone');
+});
+
+test('Connect agent locks the board before it copies a config', async ({ page, request, baseURL }) => {
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  const { topic, link } = boardLink(baseURL);
+
+  // Opened in the web app only: the server has never seen a key or an envelope.
+  await page.goto(`/${new URL(link).hash}`);
+  await page.locator('#app-dialog-confirm').click();
+  await expect(page.locator('#connect-agent-btn')).toBeVisible({ timeout: 15_000 });
+  expect(await lockedInstructions(request, baseURL, topic)).toBe(false);
+
+  await page.locator('#connect-agent-btn').click();
+  await page.locator('#app-dialog-confirm').click();
+  await expect(page.getByText('Agent config copied')).toBeVisible();
+  expect(await lockedInstructions(request, baseURL, topic)).toBe(true);
+  const config = JSON.parse(await page.evaluate(() => navigator.clipboard.readText()));
+  expect(Object.keys(config.mcpServers.pigeon.headers)).toEqual(['X-Pigeon-Key']);
 });
 
 // One agent = one bridge process, spoken to over stdio (see encrypted-board.spec.js).

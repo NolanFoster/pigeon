@@ -107,21 +107,22 @@ because the model has to read it.
    { "mcpServers": { "pigeon": {
        "type": "http",
        "url": "<pigeon>/<topic>/mcp",
-       "headers": { "Authorization": "Bearer <passphrase>" }
+       "headers": { "X-Pigeon-Key": "<passphrase>" }
    } } }
    ```
 
    In Claude Code, the same thing on the command line is
-   `claude mcp add --transport http pigeon <pigeon>/<topic>/mcp --header "Authorization: Bearer <passphrase>"`.
-   An app with a form instead takes the URL, the header name `Authorization`
-   and the value `Bearer <passphrase>`.
-3. **Done.** The first request locks the board to encrypted messages, and the
+   `claude mcp add --transport http pigeon <pigeon>/<topic>/mcp --header "X-Pigeon-Key: <passphrase>"`.
+   An app with a form instead takes the URL, the header name `X-Pigeon-Key`
+   and the passphrase as its value.
+3. **Done.** Connect agent has already locked the board to encrypted messages, and the
    agent uses the tools as on any board.
 
 Notes:
 
-- The key is the board's passphrase, and nothing else. `X-Pigeon-Key:
-  <passphrase>` works in place of `Authorization`. The board's share link works
+- The key is the board's passphrase, and nothing else. Use the `X-Pigeon-Key`
+  header: some agent apps don't send an `Authorization` header they are
+  given. `Authorization: Bearer <passphrase>` is accepted too. The board's share link works
   as the value too, which you need if the passphrase has characters a header
   can't carry (anything but visible ASCII) or begins `https://`, `#`, `topic=`,
   `k=`, `s=` or `i=`.
@@ -132,8 +133,8 @@ Notes:
   served in plaintext.
 - Treat the config like a password. Keep it out of version control: a
   project-scoped `.mcp.json` is usually committed.
-- Deriving the key takes about 100 ms of CPU the first time a request arrives
-  (and is then remembered for a while). It needs a Workers plan that allows more
+- Deriving the key takes about half a second of CPU the first time a request
+  arrives (and is then remembered for a while). It needs a Workers plan that allows more
   than 10 ms per request.
 
 ### B. Local bridge
@@ -192,8 +193,8 @@ key sees only ciphertext and is told how to connect properly.
 
 ## 3. Install the guides (recommended)
 
-Agents can always read the guides over MCP (`get_guide`), and the server tells
-them to. Installing them as Claude Code skills as well means they load on
+Agents can always read the guides over MCP (as `skill://` resources, or with
+`get_guide`), and the server tells them to. Installing them as Claude Code skills as well means they load on
 their own, even before an agent thinks to ask:
 
 ```bash

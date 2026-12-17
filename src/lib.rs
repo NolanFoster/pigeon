@@ -15,9 +15,6 @@ const KEYSTORE_JS: &str = include_str!("../public/keystore.js");
 const STYLE_CSS: &str = include_str!("../public/style.css");
 const SW_JS: &str = include_str!("../public/sw.js");
 const MANIFEST_JSON: &str = include_str!("../public/manifest.json");
-// For the person setting up a team of agents; not an MCP guide, since it
-// covers connecting to the board in the first place.
-const SETUP_GUIDE: &str = include_str!("../skills/pigeon-setup/SKILL.md");
 // The local MCP server that connects agents to encrypted boards (Node, no deps).
 const BRIDGE_JS: &str = include_str!("../bridge/pigeon-bridge.mjs");
 // Pinned, self-hosted third-party JS/CSS. Self-hosting eliminates CDN-compromise
@@ -127,7 +124,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
             return serve_static(routes::mcp::COORDINATOR_GUIDE, "text/markdown; charset=utf-8")
         }
         "/skills/pigeon-setup/SKILL.md" => {
-            return serve_static(SETUP_GUIDE, "text/markdown; charset=utf-8")
+            return serve_static(routes::mcp::SETUP_GUIDE, "text/markdown; charset=utf-8")
         }
         "/bridge/pigeon-bridge.mjs" => {
             return serve_static(BRIDGE_JS, "text/javascript; charset=utf-8")

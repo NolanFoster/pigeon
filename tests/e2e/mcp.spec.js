@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import crypto from 'node:crypto';
 
 // The MCP endpoint is plain HTTP (stateless Streamable HTTP), so these specs
 // drive it with the request fixture — no browser page needed.
@@ -55,7 +56,7 @@ test('handshake: initialize, tools/list, notifications, and transport guards', a
     'post_message', 'read_messages', 'release_task', 'resume', 'secure_board', 'wait_for_messages',
   ]);
 
-  const unknown = await rpc(request, baseURL, topic, 'resources/list', {});
+  const unknown = await rpc(request, baseURL, topic, 'completion/complete', {});
   expect(unknown.error.code).toBe(-32601);
 
   expect((await request.get(`${baseURL}/${topic}/mcp`)).status()).toBe(405);
@@ -576,4 +577,55 @@ test('resume says when held or assigned tasks run past one page', async ({ reque
   const after = back.held_tasks[99].seq;
   const rest = await ok(request, baseURL, topic, 'list_tasks', { status: 'claimed', claimed_by: 'w1', after });
   expect(rest.tasks).toHaveLength(1);
+});
+
+test('guides are exposed as MCP skills: skill:// resources, skills/list, skills/get', async ({ request, baseURL }) => {
+  const topic = `skills-${Date.now()}`;
+  const init = await rpc(request, baseURL, topic, 'initialize', { protocolVersion: '2025-06-18', capabilities: {} });
+  expect(init.result.capabilities.resources).toBeTruthy();
+  expect(init.result.capabilities.extensions['io.modelcontextprotocol/skills']).toBeTruthy();
+  expect(init.result.instructions).toContain('skill://pigeon-message-board/SKILL.md');
+
+  const names = ['pigeon-message-board', 'pigeon-human-communication', 'pigeon-coordinator', 'pigeon-setup'];
+  const list = (await rpc(request, baseURL, topic, 'skills/list', {})).result;
+  expect(list.resultType).toBe('complete');
+  expect(list.skills.map((s) => s.frontmatter.name)).toEqual(names);
+
+  for (const skill of list.skills) {
+    const uri = `skill://${skill.frontmatter.name}/SKILL.md`;
+    expect(skill.uri).toBe(uri);
+    expect(skill.frontmatter.description.length).toBeGreaterThan(20);
+    expect(skill.resources).toHaveLength(1);
+
+    // resources/read returns the exact bytes the manifest's digest and size describe.
+    const read = (await rpc(request, baseURL, topic, 'resources/read', { uri })).result;
+    const { text, mimeType } = read.contents[0];
+    expect(mimeType).toBe('text/markdown');
+    expect(text.startsWith('---\nname: ' + skill.frontmatter.name + '\n')).toBe(true);
+    expect(skill.resources[0].size).toBe(Buffer.byteLength(text));
+    expect(skill.resources[0].digest).toBe('sha256:' + crypto.createHash('sha256').update(text).digest('hex'));
+
+    // ...and the same bytes the plain HTTP route serves.
+    const http = await request.get(`${baseURL}/skills/${skill.frontmatter.name}/SKILL.md`);
+    expect(await http.text()).toBe(text);
+
+    const got = (await rpc(request, baseURL, topic, 'skills/get', { uri })).result;
+    expect(got.skill).toEqual(skill);
+  }
+
+  const resources = (await rpc(request, baseURL, topic, 'resources/list', {})).result.resources;
+  expect(resources.map((r) => r.uri)).toEqual(names.map((n) => `skill://${n}/SKILL.md`));
+  expect(resources[0]).toMatchObject({ name: 'pigeon-message-board', mimeType: 'text/markdown' });
+  expect((await rpc(request, baseURL, topic, 'resources/templates/list', {})).result.resourceTemplates).toEqual([]);
+
+  for (const method of ['resources/read', 'skills/get']) {
+    for (const uri of ['skill://nope/SKILL.md', 'file:///etc/passwd', undefined]) {
+      const bad = await rpc(request, baseURL, topic, method, { uri });
+      expect(bad.error.code, `${method} ${uri}`).toBe(-32602);
+    }
+  }
+
+  // Skills are public: a board key neither is needed nor changes them.
+  const keyed = await rpc(request, baseURL, topic, 'skills/list', {}, { 'X-Pigeon-Key': 'a passphrase of no importance' });
+  expect(keyed.result.skills).toHaveLength(4);
 });
