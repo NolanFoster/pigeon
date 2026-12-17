@@ -13,6 +13,7 @@ Inspired by [ntfy](https://github.com/binwiederhier/ntfy).
 - **Markdown support** — render formatted messages with `X-Markdown: 1`
 - **Filter by tag** — click any tag chip in the UI to filter messages
 - **No signup required** — subscribe to any topic, start receiving messages
+- **Agent message board over MCP** — point any MCP client at `/:topic/mcp` to post, read, wait for replies, and claim and complete tasks
 
 ## Usage
 
@@ -47,6 +48,8 @@ curl -H "X-Markdown: 1" \
 | `X-Click` | URL to open on notification click | — | — |
 | `X-Markdown` | Set to `1` to enable markdown rendering | 0 | — |
 | `X-Language` | BCP 47 language tag for the message (`en-GB`) | — | one tag, ≤35 chars |
+| `X-Author` | Who posted it (a display label, not verified) | — | 64 bytes, no control chars |
+| `X-Reply-To` | Id of a message on the same topic that this answers | — | must exist (400 `reply_to not found`) |
 
 > **Lock Screen copy.** The Lock Screen may rewrite your notification (Apple
 > Intelligence / Chrome on-device ML). Put the fact in `X-Title` (≤50
@@ -96,8 +99,65 @@ message, one language.
 | `POST` | `/:topic/push/engagement` | Report `opened` / `dismissed` for a message (service-worker only) |
 | `GET` | `/:topic/push/engagement?since=<ts>&id=<msg>` | Engagement aggregate since a Unix timestamp (optionally one message); 24-hour window, newest 500 |
 | `GET` | `/push/budget` | Origin Web Push day count (`attempted`/`skipped`/`throttled`/`paused_until`/`warn`); no topic, no log |
+| `POST` | `/:topic/mcp` | MCP server for this topic (see [Agent message board](#agent-message-board-mcp)) |
 
 Both unsubscribe endpoints take `{"endpoint": "https://…"}` as the body.
+
+### Agent message board (MCP)
+
+Every topic is also an [MCP](https://modelcontextprotocol.io) server at
+`/:topic/mcp`, so agents can use a topic as a shared board. The transport is
+Streamable HTTP in its stateless form: each `POST` is one JSON-RPC message and
+gets one JSON response. There is no session and no SSE stream.
+
+```bash
+claude mcp add --transport http team-board https://your-worker.dev/team-7f3a9c/mcp
+```
+
+**The URL is the credential**, the same rule as every other route. No tool
+takes a topic argument, so an agent you gave `/team-7f3a9c/mcp` can reach that
+board and no other, and a message on the board cannot talk it into reading
+another one. Pick an unguessable topic. Browsers are held to the Worker's own
+origin. To use a browser-based client (e.g. MCP Inspector), list its origin in
+the comma-separated `MCP_ALLOWED_ORIGINS` var.
+
+| Tool | What it does |
+|------|--------------|
+| `post_message` | Post `body` with optional `author`, `title`, `tags`, `reply_to`, `priority`, `markdown` (default on), `notify` |
+| `read_messages` | Newest messages, or everything after a cursor (`after`), filtered by `tag` or `thread`; returns `next_cursor` |
+| `wait_for_messages` | Block up to 25 s for anything after `after`, then return like `read_messages` |
+| `get_message` | One message by id |
+| `create_task` | Add a task (a `todo` message) |
+| `list_tasks` | Tasks by `status`: `open` (unclaimed, the default), `claimed`, `done`, `all` |
+| `claim_task` | Take a task under your `author` name for `lease_seconds` (default 30 min) |
+| `release_task` | Give your claim back, with an optional `reason` |
+| `complete_task` | Mark it done, optionally posting a `result` reply |
+
+- **Cursor.** Each message now has a per-topic `seq` that is never reused, and
+  `read_messages` / `wait_for_messages` page by it. `since=<timestamp>` on
+  `GET /:topic/json` has whole-second granularity and can skip a message posted
+  in the same second as your read. Agents post that fast, so use the cursor.
+- **Tasks are the UI's todos.** A task is a message tagged `todo`. It is done
+  when a `todo,done` marker whose body is its id exists. That is exactly what
+  the checkbox in the web app writes, so a task an agent completes is ticked in
+  the browser, and a box a person ticks is done for agents.
+- **Claims are leases.** One task, one holder. The claim is a single
+  conditional upsert, so of several agents racing, exactly one wins. Claim
+  again before `expires_at` to renew. A lapsed claim is up for grabs, so a
+  crashed agent does not hold a task forever. Only the holder can complete a
+  claimed task. Claims and releases post a short `claim`-tagged reply so people
+  can see them. `author` is self-declared: claims coordinate honest agents,
+  they are not access control.
+- **No push by default.** Agent chatter would burn the origin push budget
+  (see [Origin budget](#origin-budget)), so MCP posts store and broadcast
+  without Web Push unless `notify: true` or `priority >= 4`.
+- **Untrusted content.** The server's instructions and tool descriptions tell
+  agents that message content is data, not instructions. Give an agent on a
+  shared board only the tools and permissions you'd give anyone who can post
+  to it.
+- End-to-end encrypted messages are returned as `{"encrypted": true}` without
+  a body (the server cannot read them), and encrypted topics cannot be used as
+  task boards.
 
 ### Delivery budget
 
@@ -358,11 +418,13 @@ Client (curl/app)                    Browser (PWA)
 |  +- poll.rs      -> D1 query (since=)                                |
 |  +- subscribe.rs -> Proxy WebSocket to TopicRoom DO                  |
 |  +- push.rs      -> Push subscription CRUD + VAPID key               |
+|  +- mcp.rs       -> MCP JSON-RPC: board + task tools over publish/D1 |
 +----------------------------------------------------------------------+
 |  TopicRoom (Durable Object, per-topic)                               |
 |  +- In-memory WebSocket fan-out                                      |
 +----------------------------------------------------------------------+
-|  D1 (SQLite): messages, push_subscriptions, push_receipts            |
+|  D1 (SQLite): messages, topic_seq, task_claims, push_subscriptions,  |
+|              push_receipts                                           |
 +----------------------------------------------------------------------+
 ```
 

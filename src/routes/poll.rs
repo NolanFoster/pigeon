@@ -70,6 +70,7 @@ pub async fn delete(_req: Request, ctx: RouteContext<Context>) -> Result<Respons
     validate_topic(topic)?;
     let d1 = ctx.env.d1("DB")?;
     db::delete_messages(&d1, topic).await?;
+    db::delete_claims_for_topic(&d1, topic).await?;
     Response::ok("deleted")
 }
 
@@ -80,6 +81,9 @@ pub async fn delete_one(_req: Request, ctx: RouteContext<Context>) -> Result<Res
 
     let d1 = ctx.env.d1("DB")?;
     db::delete_message(&d1, &topic, &id).await?;
+    // A deleted task (or the UI's edit, which deletes and republishes) must
+    // not leave a claim behind on an id nothing can see.
+    db::delete_claim(&d1, &topic, &id).await?;
 
     let event = serde_json::json!({
         "deleted": true,

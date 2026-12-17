@@ -2,165 +2,167 @@ use uuid::Uuid;
 use worker::*;
 use worker::wasm_bindgen::JsValue;
 
+use crate::budget::BudgetSnapshot;
 use crate::db;
-use crate::models::{valid_language_tag, Message, validate_topic, PushSubscriptionRecord};
+use crate::models::{
+    valid_author, valid_language_tag, valid_message_id, validate_topic, Message,
+    PushSubscriptionRecord,
+};
 
 // ntfy 2.28 field caps. Titles and tags are fan-out amplifiers: every
 // subscriber's Web Push carries them, so an unbounded header inflates every
 // fan-out. Byte length, not character length (matches ntfy and how FCM counts).
 const TITLE_MAX_BYTES: usize = 1024;
 const TAGS_MAX_BYTES: usize = 512;
+pub const PLAINTEXT_MAX_BYTES: usize = 8192;
+pub const ENCRYPTED_MAX_BYTES: usize = 16384;
 
-pub async fn handle(mut req: Request, ctx: RouteContext<Context>) -> Result<Response> {
-    let topic = ctx.param("topic").unwrap().to_string();
-    validate_topic(&topic)?;
+/// Everything a publish needs, independent of how it arrived (HTTP headers on
+/// `POST /:topic`, or arguments to the MCP `post_message` tool).
+#[derive(Debug, Default)]
+pub struct PublishInput {
+    pub topic: String,
+    pub body: String,
+    pub encrypted: bool,
+    pub title: Option<String>,
+    pub tags: Option<String>,
+    pub click: Option<String>,
+    pub image: Option<String>,
+    pub markdown: bool,
+    pub language: Option<String>,
+    pub priority: u8,
+    /// Store and broadcast, but do not fan out Web Push (X-Push: 0).
+    pub push_off: bool,
+    pub author: Option<String>,
+    pub reply_to: Option<String>,
+}
 
-    // Extract every header value we need up-front so the immutable borrow on
-    // `req.headers()` ends before the mutable `req.text()` call below.
-    let (
-        is_encrypted,
-        max_body,
-        content_length_opt,
-        priority,
-        title_header,
-        tags_header,
-        click_header,
-        image_header,
-        markdown_header,
-        language_header,
-        push_header,
-    ) = {
-        let headers = req.headers();
-        let content_type = headers.get("Content-Type")?.unwrap_or_default();
-        let encrypted_header = headers
-            .get("X-Encrypted")?
-            .map(|v| v == "1" || v == "true" || v == "yes")
-            .unwrap_or(false);
-        let is_encrypted = encrypted_header || content_type == "application/vnd.pigeon.e2ee+json";
-        // Encrypted payloads carry a base64url ciphertext envelope inside JSON,
-        // which inflates the wire size. Allow a larger ceiling for those.
-        let max_body = if is_encrypted { 16384 } else { 8192 };
-        let content_length_opt = headers.get("Content-Length")?;
-        let priority: u8 = headers
-            .get("X-Priority")?
-            .or(headers.get("Priority")?)
-            .and_then(|p| p.parse().ok())
-            .unwrap_or(3)
-            .clamp(1, 5);
-        let title_header = headers.get("X-Title")?.or(headers.get("Title")?);
-        let tags_header = headers.get("X-Tags")?.or(headers.get("Tags")?);
-        let click_header = headers.get("X-Click")?.or(headers.get("Click")?);
-        let image_header = headers.get("X-Image")?.or(headers.get("Image")?);
-        let markdown_header = headers
-            .get("X-Markdown")?
-            .or(headers.get("Markdown")?)
-            .map(|v| v == "1" || v == "true" || v == "yes")
-            .unwrap_or(false);
-        let language_header = headers.get("X-Language")?.or(headers.get("Language")?);
-        let push_header = headers.get("X-Push")?.or(headers.get("Push")?);
-        (
-            is_encrypted,
-            max_body,
-            content_length_opt,
-            priority,
-            title_header,
-            tags_header,
-            click_header,
-            image_header,
-            markdown_header,
-            language_header,
-            push_header,
-        )
-    };
+/// A publish the caller asked for wrongly: (HTTP status, message). The message
+/// strings are part of the HTTP API (`title too long`, ...), so keep them.
+#[derive(Debug)]
+pub enum PublishError {
+    Invalid(u16, String),
+    Internal(Error),
+}
 
-    // X-Push (alias Push) is the publisher's fan-out switch (#61). 0/off/false
-    // stores and broadcasts without fanning out; 1/on is the default no-op.
-    // Anything else is 400 "push invalid", same shape as "language invalid".
-    let push_off = match push_header.as_deref() {
-        None => false,
-        Some(v) => match v.trim().to_ascii_lowercase().as_str() {
-            "0" | "off" | "false" => true,
-            "1" | "on" => false,
-            _ => return Response::error("push invalid", 400),
-        },
-    };
-
-    // Publish field caps (§1). Reject before D1 insert so a 1 MB title can't
-    // inflate every fan-out. The caps apply to the plaintext path only — E2EE
-    // POSTs ignore content headers (the plaintext lives inside the envelope),
-    // and their size stays bounded by the body ceiling.
-    if !is_encrypted {
-        if let Some(t) = title_header.as_deref() {
-            if t.len() > TITLE_MAX_BYTES {
-                return Response::error("title too long", 400);
-            }
-        }
-        if let Some(t) = tags_header.as_deref() {
-            if t.len() > TAGS_MAX_BYTES {
-                return Response::error("tags too long", 400);
-            }
-        }
-        // A publisher who set X-Language meant it: reject a bad tag rather than
-        // silently dropping it (same rule as over-long titles and tags).
-        if let Some(l) = language_header.as_deref() {
-            if !valid_language_tag(l) {
-                return Response::error("language invalid", 400);
-            }
-        }
+impl From<Error> for PublishError {
+    fn from(e: Error) -> Self {
+        PublishError::Internal(e)
     }
+}
 
-    // Reject oversized bodies before reading them — otherwise a 100MB POST
-    // is fully buffered into worker memory before the post-read check fires.
-    // Clients can lie about / omit Content-Length, so we still check after.
-    if let Some(cl) = content_length_opt {
-        if let Ok(n) = cl.parse::<usize>() {
-            if n > max_body {
-                return Response::error("Payload Too Large", 413);
-            }
-        }
+impl From<serde_json::Error> for PublishError {
+    fn from(e: serde_json::Error) -> Self {
+        PublishError::Internal(e.into())
     }
+}
 
-    let body = req.text().await?;
-    if body.len() > max_body {
-        return Response::error("Payload Too Large", 413);
+fn invalid(status: u16, msg: &str) -> PublishError {
+    PublishError::Invalid(status, msg.to_string())
+}
+
+pub struct Published {
+    pub msg: Message,
+    /// Web Push requests this publish scheduled.
+    pub scheduled: i64,
+    pub paused: bool,
+    pub snapshot: BudgetSnapshot,
+}
+
+/// Validate the content fields. The caps apply to the plaintext path only —
+/// E2EE publishes ignore content headers (the plaintext lives inside the
+/// envelope), and their size stays bounded by the body ceiling.
+fn validate(input: &PublishInput) -> std::result::Result<(), PublishError> {
+    validate_topic(&input.topic).map_err(|e| PublishError::Invalid(400, e.to_string()))?;
+    let max_body = if input.encrypted { ENCRYPTED_MAX_BYTES } else { PLAINTEXT_MAX_BYTES };
+    if input.body.len() > max_body {
+        return Err(invalid(413, "Payload Too Large"));
     }
+    if input.encrypted {
+        return Ok(());
+    }
+    if input.title.as_deref().is_some_and(|t| t.len() > TITLE_MAX_BYTES) {
+        return Err(invalid(400, "title too long"));
+    }
+    if input.tags.as_deref().is_some_and(|t| t.len() > TAGS_MAX_BYTES) {
+        return Err(invalid(400, "tags too long"));
+    }
+    // A publisher who set X-Language meant it: reject a bad tag rather than
+    // silently dropping it (same rule as over-long titles and tags).
+    if input.language.as_deref().is_some_and(|l| !valid_language_tag(l)) {
+        return Err(invalid(400, "language invalid"));
+    }
+    if input.author.as_deref().is_some_and(|a| !valid_author(a)) {
+        return Err(invalid(400, "author invalid"));
+    }
+    if input.reply_to.as_deref().is_some_and(|r| !valid_message_id(r)) {
+        return Err(invalid(400, "reply_to invalid"));
+    }
+    Ok(())
+}
 
-    // For E2EE the language lives inside the ciphertext (the client seals it
-    // next to title/click/image); the server ignores the header and stores None.
-    let (title, tags, click, image, markdown, language) = if is_encrypted {
-        (Some("[encrypted]".to_string()), None, None, None, false, None)
+/// The one publish path: validate, store (assigning `seq`), broadcast to
+/// WebSocket subscribers, and schedule the budgeted Web Push fan-out.
+pub async fn publish(
+    env: &Env,
+    ctx: &Context,
+    input: PublishInput,
+) -> std::result::Result<Published, PublishError> {
+    validate(&input)?;
+    let topic = input.topic;
+
+    let d1 = env.d1("DB")?;
+
+    // For E2EE the author, reply_to and language live inside the ciphertext
+    // (or not at all); the server ignores them and stores None, like every
+    // other content header.
+    let (title, tags, click, image, markdown, language, author, reply_to) = if input.encrypted {
+        (Some("[encrypted]".to_string()), None, None, None, false, None, None, None)
     } else {
         (
-            title_header,
-            tags_header,
-            click_header,
-            image_header,
-            markdown_header,
-            language_header,
+            input.title,
+            input.tags,
+            input.click,
+            input.image,
+            input.markdown,
+            input.language,
+            input.author.map(|a| a.trim().to_string()),
+            input.reply_to,
         )
     };
+
+    // A reply must answer a message that exists on this topic: a dangling
+    // reply_to renders as a thread with no root.
+    if let Some(parent) = reply_to.as_deref() {
+        if db::get_message(&d1, &topic, parent).await?.is_none() {
+            return Err(invalid(400, "reply_to not found"));
+        }
+    }
 
     let now = Date::now().as_millis() / 1000;
 
-    let msg = Message {
+    let mut msg = Message {
         id: Uuid::new_v4().to_string(),
         topic: topic.clone(),
         title,
-        message: body,
-        priority,
+        message: input.body,
+        priority: input.priority.clamp(1, 5),
         tags,
         click,
         image,
         markdown,
-        encrypted: is_encrypted,
+        encrypted: input.encrypted,
         language,
+        seq: None,
+        author,
+        reply_to,
         created_at: now as i64,
     };
+    let priority = msg.priority;
+    let push_off = input.push_off;
 
     // Insert into D1
-    let d1 = ctx.d1("DB")?;
-    db::insert_message(&d1, &msg).await?;
-
+    msg.seq = Some(db::insert_message(&d1, &msg).await?);
     // Opportunistic receipt retention (§56): delete rows older than 24h for this
     // topic at the start of the publish. No cron, no Queue — this rides the
     // publish that already touches the table.
@@ -173,7 +175,7 @@ pub async fn handle(mut req: Request, ctx: RouteContext<Context>) -> Result<Resp
     }
 
     // Broadcast to WebSocket subscribers via Durable Object
-    let namespace = ctx.durable_object("TOPIC_ROOM")?;
+    let namespace = env.durable_object("TOPIC_ROOM")?;
     let stub = namespace.id_from_name(&topic)?.get_stub()?;
     let broadcast_body = serde_json::to_string(&msg)?;
 
@@ -203,7 +205,7 @@ pub async fn handle(mut req: Request, ctx: RouteContext<Context>) -> Result<Resp
     // the delivery to wait_until so a slow push service never stalls the
     // response. The response carries this publish's attempt count, the day's
     // count, and the receipts URL.
-    let subscriptions = crate::webpush::prepare_subscriptions(&ctx.env, &topic).await?;
+    let subscriptions = crate::webpush::prepare_subscriptions(env, &topic).await?;
     let n = subscriptions.len() as i64;
 
     let now_secs = now as i64;
@@ -231,10 +233,10 @@ pub async fn handle(mut req: Request, ctx: RouteContext<Context>) -> Result<Resp
     if scheduled > 0 {
         let to_attempt: Vec<PushSubscriptionRecord> =
             subscriptions.into_iter().take(scheduled as usize).collect();
-        let env = ctx.env.clone();
+        let env = env.clone();
         let msg_clone = msg.clone();
         let day = snapshot.day.clone();
-        ctx.data.wait_until(async move {
+        ctx.wait_until(async move {
             if let Err(e) =
                 crate::webpush::send_push_to_topic(&env, &msg_clone, &to_attempt, &day).await
             {
@@ -242,6 +244,91 @@ pub async fn handle(mut req: Request, ctx: RouteContext<Context>) -> Result<Resp
             }
         });
     }
+
+    Ok(Published { msg, scheduled, paused, snapshot })
+}
+
+pub async fn handle(mut req: Request, ctx: RouteContext<Context>) -> Result<Response> {
+    let topic = ctx.param("topic").unwrap().to_string();
+    validate_topic(&topic)?;
+
+    // Extract every header value we need up-front so the immutable borrow on
+    // `req.headers()` ends before the mutable `req.text()` call below.
+    let (mut input, content_length_opt, push_header) = {
+        let headers = req.headers();
+        let content_type = headers.get("Content-Type")?.unwrap_or_default();
+        let encrypted_header = headers
+            .get("X-Encrypted")?
+            .map(|v| v == "1" || v == "true" || v == "yes")
+            .unwrap_or(false);
+        let encrypted = encrypted_header || content_type == "application/vnd.pigeon.e2ee+json";
+        let priority: u8 = headers
+            .get("X-Priority")?
+            .or(headers.get("Priority")?)
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(3)
+            .clamp(1, 5);
+        let input = PublishInput {
+            topic: topic.clone(),
+            body: String::new(),
+            encrypted,
+            title: headers.get("X-Title")?.or(headers.get("Title")?),
+            tags: headers.get("X-Tags")?.or(headers.get("Tags")?),
+            click: headers.get("X-Click")?.or(headers.get("Click")?),
+            image: headers.get("X-Image")?.or(headers.get("Image")?),
+            markdown: headers
+                .get("X-Markdown")?
+                .or(headers.get("Markdown")?)
+                .map(|v| v == "1" || v == "true" || v == "yes")
+                .unwrap_or(false),
+            language: headers.get("X-Language")?.or(headers.get("Language")?),
+            priority,
+            push_off: false,
+            author: headers.get("X-Author")?.or(headers.get("Author")?),
+            reply_to: headers.get("X-Reply-To")?.or(headers.get("Reply-To")?),
+        };
+        let push_header = headers.get("X-Push")?.or(headers.get("Push")?);
+        (input, headers.get("Content-Length")?, push_header)
+    };
+
+    // X-Push (alias Push) is the publisher's fan-out switch (#61). 0/off/false
+    // stores and broadcasts without fanning out; 1/on is the default no-op.
+    // Anything else is 400 "push invalid", same shape as "language invalid".
+    input.push_off = match push_header.as_deref() {
+        None => false,
+        Some(v) => match v.trim().to_ascii_lowercase().as_str() {
+            "0" | "off" | "false" => true,
+            "1" | "on" => false,
+            _ => return Response::error("push invalid", 400),
+        },
+    };
+
+    // Reject bad headers before reading the body, so a 1 MB title can't make
+    // us buffer anything. The body-size check below is repeated by validate().
+    if let Err(PublishError::Invalid(status, msg)) = validate(&input) {
+        return Response::error(msg, status);
+    }
+
+    // Reject oversized bodies before reading them — otherwise a 100MB POST
+    // is fully buffered into worker memory before the post-read check fires.
+    // Clients can lie about / omit Content-Length, so validate() checks again.
+    let max_body = if input.encrypted { ENCRYPTED_MAX_BYTES } else { PLAINTEXT_MAX_BYTES };
+    if let Some(cl) = content_length_opt {
+        if let Ok(n) = cl.parse::<usize>() {
+            if n > max_body {
+                return Response::error("Payload Too Large", 413);
+            }
+        }
+    }
+
+    input.body = req.text().await?;
+
+    let Published { msg, scheduled, paused, snapshot } =
+        match publish(&ctx.env, &ctx.data, input).await {
+            Ok(p) => p,
+            Err(PublishError::Invalid(status, m)) => return Response::error(m, status),
+            Err(PublishError::Internal(e)) => return Err(e),
+        };
 
     let resp = Response::from_json(&msg)?;
     resp.headers().set("X-Message-Id", &msg.id)?;
@@ -257,13 +344,13 @@ pub async fn handle(mut req: Request, ctx: RouteContext<Context>) -> Result<Resp
     if scheduled > 0 {
         resp.headers().set(
             "X-Push-Receipts",
-            &format!("/{}/push/receipts?id={}", topic, msg.id),
+            &format!("/{}/push/receipts?id={}", msg.topic, msg.id),
         )?;
         // Engagement is a pointer, not a payload (#66): the rows appear later,
         // when a person acts on the toast. The publish never blocks on it.
         resp.headers().set(
             "X-Push-Engagement",
-            &format!("/{}/push/engagement?id={}", topic, msg.id),
+            &format!("/{}/push/engagement?id={}", msg.topic, msg.id),
         )?;
     }
     Ok(resp)

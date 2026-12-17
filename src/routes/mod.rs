@@ -1,3 +1,4 @@
+pub mod mcp;
 pub mod poll;
 pub mod publish;
 pub mod push;
