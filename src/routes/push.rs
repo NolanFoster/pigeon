@@ -54,6 +54,19 @@ pub async fn subscribe(mut req: Request, ctx: RouteContext<Context>) -> Result<R
     // the worker turns into a generic HTTP-POST amplifier (every publish
     // triggers a signed POST to whatever URL the subscriber registered).
     if let Err(e) = validate_push_endpoint(&body.endpoint) {
+        // Log the host and length, never the endpoint: the full URL is the
+        // capability that delivers to this browser.
+        let host = Url::parse(&body.endpoint)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_string))
+            .unwrap_or_else(|| "-".into());
+        console_log!(
+            "push subscribe rejected: topic={} host={} len={} reason={}",
+            topic,
+            host,
+            body.endpoint.len(),
+            e
+        );
         return Response::error(format!("invalid push endpoint: {}", e), 400);
     }
     let d1 = ctx.d1("DB")?;
