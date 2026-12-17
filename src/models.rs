@@ -39,6 +39,9 @@ pub fn valid_language_tag(tag: &str) -> bool {
 const PUSH_HOST_SUFFIXES: &[&str] = &[
     "fcm.googleapis.com",
     "android.googleapis.com",
+    // Chrome issues endpoints on this FCM host to some Android installs
+    // (Chromium's kPushMessagingStagingGcmEndpoint); seen in production.
+    "jmt17.google.com",
     ".push.services.mozilla.com",
     "updates.push.services.mozilla.com",
     ".notify.windows.com",
@@ -342,6 +345,9 @@ mod tests {
     #[test]
     fn validate_push_endpoint_accepts_named_push_hosts() {
         assert!(validate_push_endpoint("https://fcm.googleapis.com/fcm/send/x").is_ok());
+        assert!(validate_push_endpoint("https://jmt17.google.com/fcm/send/x").is_ok());
+        // Exact host only: other google.com names are not push services.
+        assert!(validate_push_endpoint("https://evil.google.com/fcm/send/x").is_err());
         assert!(validate_push_endpoint("https://updates.push.services.mozilla.com/wpush/v2/x").is_ok());
         assert!(validate_push_endpoint("https://web.push.apple.com/QPabcdef").is_ok());
     }
