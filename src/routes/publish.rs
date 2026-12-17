@@ -12,7 +12,7 @@ use crate::models::{
 // ntfy 2.28 field caps. Titles and tags are fan-out amplifiers: every
 // subscriber's Web Push carries them, so an unbounded header inflates every
 // fan-out. Byte length, not character length (matches ntfy and how FCM counts).
-const TITLE_MAX_BYTES: usize = 1024;
+pub const TITLE_MAX_BYTES: usize = 1024;
 const TAGS_MAX_BYTES: usize = 512;
 pub const PLAINTEXT_MAX_BYTES: usize = 8192;
 pub const ENCRYPTED_MAX_BYTES: usize = 16384;
@@ -35,9 +35,12 @@ pub struct PublishInput {
     pub push_off: bool,
     pub author: Option<String>,
     pub reply_to: Option<String>,
-    /// X-Replaces: the id of the message this one is an edit of (the web UI
-    /// edits by republishing under a new id and deleting the old one). A
-    /// task's claim and the replies threaded under the old id move to the new.
+    /// X-Replaces: the id of the message this one is an edit of. The server
+    /// performs the whole edit in the insert's transaction: the new message
+    /// inherits the old one's author and reply_to (unless given), the old one
+    /// is deleted, and its claim, replies and completion markers move to the
+    /// new id. Messages are otherwise immutable, which is why an edit is a
+    /// republish at all.
     pub replaces: Option<String>,
 }
 
@@ -120,6 +123,22 @@ pub async fn publish(
 
     let d1 = env.d1("DB")?;
 
+    // An edit inherits what the editor did not restate. The web UI sends only
+    // X-Replaces: an author like "Claude 🐦" cannot travel in a browser header
+    // (fetch refuses non-Latin-1 header values, and Latin-1 ones arrive
+    // mis-decoded), so the server copies it from the row it is replacing.
+    let replaced = match input.replaces.as_deref() {
+        Some(old) => db::get_message(&d1, &topic, old).await?,
+        None => None,
+    };
+    let (input_author, input_reply_to) = match &replaced {
+        Some(old) if !input.encrypted => (
+            input.author.or_else(|| old.author.clone()),
+            input.reply_to.or_else(|| old.reply_to.clone()),
+        ),
+        _ => (input.author, input.reply_to),
+    };
+
     // For E2EE the author, reply_to and language live inside the ciphertext
     // (or not at all); the server ignores them and stores None, like every
     // other content header.
@@ -133,8 +152,8 @@ pub async fn publish(
             input.image,
             input.markdown,
             input.language,
-            input.author.map(|a| a.trim().to_string()),
-            input.reply_to,
+            input_author.map(|a| a.trim().to_string()),
+            input_reply_to,
         )
     };
 
@@ -174,12 +193,10 @@ pub async fn publish(
     let priority = msg.priority;
     let push_off = input.push_off;
 
-    // Insert into D1
-    msg.seq = Some(db::insert_message(&d1, &msg).await?);
-
-    if let Some(old) = input.replaces.as_deref() {
-        db::rekey_replaced_message(&d1, &topic, old, &msg.id).await?;
-    }
+    // Insert into D1 — with the edit's delete and re-key in the same
+    // transaction, so a failure leaves neither a half-moved thread nor two
+    // copies of the message.
+    msg.seq = Some(db::insert_message(&d1, &msg, input.replaces.as_deref()).await?);
     // Opportunistic receipt retention (§56): delete rows older than 24h for this
     // topic at the start of the publish. No cron, no Queue — this rides the
     // publish that already touches the table.
@@ -212,6 +229,16 @@ pub async fn publish(
         }
         Err(e) => {
             console_log!("DO broadcast failed: {:?}", e);
+        }
+    }
+
+    // The edit deleted the old row: tell open clients, in the same event
+    // shape as DELETE /:topic/messages/:id. New copy first, then the delete —
+    // the order the web UI's republish handling expects.
+    if let Some(old) = replaced {
+        let event = serde_json::json!({ "deleted": true, "id": old.id, "topic": topic });
+        if let Err(e) = broadcast(env, &topic, &event.to_string()).await {
+            console_log!("DO replace broadcast failed: {:?}", e);
         }
     }
 
@@ -263,6 +290,20 @@ pub async fn publish(
     }
 
     Ok(Published { msg, scheduled, paused, snapshot })
+}
+
+/// POST a JSON event to the topic's Durable Object for WebSocket fan-out.
+async fn broadcast(env: &Env, topic: &str, body: &str) -> Result<()> {
+    let stub = env.durable_object("TOPIC_ROOM")?.id_from_name(topic)?.get_stub()?;
+    let headers = Headers::new();
+    headers.set("Content-Type", "application/json")?;
+    let mut init = RequestInit::new();
+    init.with_method(Method::Post)
+        .with_headers(headers)
+        .with_body(Some(JsValue::from_str(body)));
+    stub.fetch_with_request(Request::new_with_init("https://do/broadcast", &init)?)
+        .await?;
+    Ok(())
 }
 
 pub async fn handle(mut req: Request, ctx: RouteContext<Context>) -> Result<Response> {

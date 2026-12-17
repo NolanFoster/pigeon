@@ -16,7 +16,9 @@ use worker::*;
 
 use crate::db::{self, SeqQuery, Task, TaskStatus};
 use crate::models::{valid_author, valid_message_id, validate_topic, Message};
-use crate::routes::publish::{publish, PublishError, PublishInput, Published};
+use crate::routes::publish::{
+    publish, PublishError, PublishInput, Published, PLAINTEXT_MAX_BYTES, TITLE_MAX_BYTES,
+};
 
 /// Newest first. `initialize` echoes the client's version when it is listed
 /// here and offers the first entry otherwise.
@@ -42,6 +44,9 @@ const WAIT_POLL_MS: u64 = 1000;
 const LEASE_DEFAULT_SECS: i64 = 30 * 60;
 const LEASE_MIN_SECS: i64 = 60;
 const LEASE_MAX_SECS: i64 = 24 * 3600;
+/// complete_task titles its result "Done: <task title>"; a task title near the
+/// 1024-byte cap must not make that publish fail.
+const RESULT_TITLE_MAX_BYTES: usize = TITLE_MAX_BYTES;
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
@@ -947,35 +952,82 @@ async fn complete_task(ctx: &RouteContext<Context>, topic: &str, args: Value) ->
     if db::task_is_done(&d1, topic, &args.id).await.map_err(internal)? {
         return Err("task is already complete".into());
     }
+    // Refuse a result that publish would refuse, before taking anything: a
+    // failure after the claim below must not be the common case.
+    let result = args.result.filter(|r| !r.trim().is_empty());
+    if result.as_deref().is_some_and(|r| r.len() > PLAINTEXT_MAX_BYTES) {
+        return Err(format!("result is over {PLAINTEXT_MAX_BYTES} bytes; post details with post_message"));
+    }
+
     // Completing takes the claim first, with the same atomic upsert claim_task
     // uses: it succeeds only if the task is unclaimed, lapsed, or already ours.
     // So a concurrent claim_task either beats us (and we fail here) or comes
-    // after, and then finds the marker and backs off.
+    // after, and then finds the marker and backs off. A lease we already hold
+    // is never shortened by this.
     let now = now_secs();
-    take_claim(&d1, topic, &args.id, &who, now, now + LEASE_DEFAULT_SECS).await?;
+    let prior = db::get_active_claim(&d1, topic, &args.id, now).await.map_err(internal)?;
+    let held_before = prior.as_ref().is_some_and(|(by, _)| *by == who);
+    let expires_at = match prior {
+        Some((_, exp)) if held_before => exp.max(now + LEASE_DEFAULT_SECS),
+        _ => now + LEASE_DEFAULT_SECS,
+    };
+    take_claim(&d1, topic, &args.id, &who, now, expires_at).await?;
+
+    let outcome = finish_task(ctx, &d1, topic, &task, &who, result, args.notify.unwrap_or(false)).await;
+    match outcome {
+        // Done: the claim has served its purpose.
+        Ok(_) => {
+            if let Err(e) = db::delete_claim(&d1, topic, &args.id).await {
+                console_log!("claim cleanup after completion failed: {:?}", e);
+            }
+        }
+        // Not done: give back a claim this call created, so a failed
+        // completion does not lock the task for half an hour. One the caller
+        // already held stays theirs.
+        Err(_) if !held_before => {
+            let _ = db::release_claim(&d1, topic, &args.id, &who).await;
+        }
+        Err(_) => {}
+    }
+    let (marker_id, result_id) = outcome?;
+    Ok(json!({ "completed": true, "id": args.id, "marker_id": marker_id, "result_id": result_id }))
+}
+
+/// The publishing half of complete_task, run while holding the claim.
+/// Returns `(marker_id, result_id)`.
+async fn finish_task(
+    ctx: &RouteContext<Context>,
+    d1: &D1Database,
+    topic: &str,
+    task: &Message,
+    who: &str,
+    result: Option<String>,
+    notify: bool,
+) -> std::result::Result<(String, Option<String>), String> {
     // Two completers racing on an unclaimed task: the loser of the claim
-    // already failed above; the winner may still find a marker from a
-    // completion that finished between our first check and the claim.
-    if db::task_is_done(&d1, topic, &args.id).await.map_err(internal)? {
-        let _ = db::delete_claim(&d1, topic, &args.id).await;
+    // already failed; the winner may still find a marker from a completion
+    // that finished between the first check and the claim.
+    if db::task_is_done(d1, topic, &task.id).await.map_err(internal)? {
         return Err("task is already complete".into());
     }
-    let notify = args.notify.unwrap_or(false);
 
     // The result first, so the board never shows a ticked task whose result
     // is missing because the second publish failed.
     let mut result_id = None;
-    if let Some(result) = args.result.filter(|r| !r.trim().is_empty()) {
+    if let Some(result) = result {
         let input = PublishInput {
             topic: topic.to_string(),
             body: result,
-            title: Some(format!("Done: {}", task.title.as_deref().unwrap_or("task"))),
+            title: Some(truncate_bytes(
+                &format!("Done: {}", task.title.as_deref().unwrap_or("task")),
+                RESULT_TITLE_MAX_BYTES,
+            )),
             tags: Some("result".into()),
             markdown: true,
             priority: 3,
             push_off: !notify,
-            author: Some(who.clone()),
-            reply_to: Some(args.id.clone()),
+            author: Some(who.to_string()),
+            reply_to: Some(task.id.clone()),
             ..Default::default()
         };
         result_id = Some(publish_input(ctx, input).await?.msg.id);
@@ -984,20 +1036,29 @@ async fn complete_task(ctx: &RouteContext<Context>, topic: &str, args: Value) ->
     // The completion marker, in exactly the shape the web UI writes.
     let marker = PublishInput {
         topic: topic.to_string(),
-        body: args.id.clone(),
+        body: task.id.clone(),
         tags: Some("todo,done".into()),
         priority: 3,
         // One push per completion at most: the result reply carries it.
         push_off: !(notify && result_id.is_none()),
-        author: Some(who.clone()),
-        reply_to: Some(args.id.clone()),
+        author: Some(who.to_string()),
+        reply_to: Some(task.id.clone()),
         ..Default::default()
     };
     let marker_id = publish_input(ctx, marker).await?.msg.id;
-    if let Err(e) = db::delete_claim(&d1, topic, &args.id).await {
-        console_log!("claim cleanup after completion failed: {:?}", e);
+    Ok((marker_id, result_id))
+}
+
+/// Cut `s` to at most `max` bytes on a char boundary, marking the cut.
+fn truncate_bytes(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
     }
-    Ok(json!({ "completed": true, "id": args.id, "marker_id": marker_id, "result_id": result_id }))
+    let mut cut = max.saturating_sub('…'.len_utf8());
+    while !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}…", &s[..cut])
 }
 
 #[cfg(test)]
@@ -1105,6 +1166,15 @@ mod tests {
         let full = compact(&m, true);
         assert!(full.get("truncated").is_none());
         assert_eq!(full["body"].as_str().unwrap().len(), BODY_PREVIEW_BYTES * 2);
+    }
+
+    #[test]
+    fn truncate_bytes_respects_cap_and_char_boundaries() {
+        assert_eq!(truncate_bytes("short", 10), "short");
+        let long = format!("Done: {}", "é".repeat(600));
+        let t = truncate_bytes(&long, 1024);
+        assert!(t.len() <= 1024);
+        assert!(t.ends_with('…'));
     }
 
     #[test]

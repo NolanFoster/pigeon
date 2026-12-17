@@ -2191,16 +2191,6 @@ async function uncompleteTodo(id, topic) {
   }
 }
 
-// An edit republishes a message under a new id. X-Replaces tells the server
-// which message the copy stands in for, so an agent's claim on a task and the
-// replies threaded under it move to the new id; author and thread carry over.
-function republishHeaders(msg) {
-  const headers = { 'X-Replaces': msg.id };
-  if (msg.author) headers['X-Author'] = msg.author;
-  if (msg.reply_to) headers['X-Reply-To'] = msg.reply_to;
-  return headers;
-}
-
 function todoLabel(topic, id) {
   const msg = (state.messages[topic] || []).find(m => m.id === id);
   const label = msg && (msg.title || msg.message);
@@ -2284,10 +2274,12 @@ async function toggleMarkdownTask(msgId, index) {
       const headers = { 'X-Markdown': '1', 'X-Priority': String(msg.priority || 3) };
       if (msg.title) headers['X-Title'] = msg.title;
       if (msg.tags) headers['X-Tags'] = msg.tags;
-      Object.assign(headers, republishHeaders(msg));
+      // The server replaces the original in the same transaction (deletes it,
+      // keeps its author and thread, moves an agent's claim), so no DELETE.
+      headers['X-Replaces'] = msg.id;
       await apiFetch(`/${topic}`, { method: 'POST', headers, body: newBody });
     }
-    await apiFetch(`/${topic}/messages/${msg.id}`, { method: 'DELETE' });
+    if (encrypted) await apiFetch(`/${topic}/messages/${msg.id}`, { method: 'DELETE' });
     announce(`Task ${index + 1} marked ${nowChecked ? 'complete' : 'not complete'}.`);
   } catch (err) {
     console.error('toggleMarkdownTask failed:', err);
@@ -2533,11 +2525,6 @@ async function sendMessage() {
   const priority = composePriority ? composePriority.value : '3';
 
   const editing = state.editing;
-  // The message being edited, read before the delete below removes it from
-  // state: its author, thread, and any agent's claim carry over to the copy.
-  const original = editing
-    ? (state.messages[editing.topic] || []).find(m => m.id === editing.id)
-    : null;
   // Saving an edit republishes the message under a new id; read the position it
   // holds now, before the delete below retires it, so the saved copy stays put
   // in the list rather than jumping to the top.
@@ -2573,7 +2560,11 @@ async function sendMessage() {
       });
       publishedId = res.headers.get('X-Message-Id');
     } else {
-      if (editing) {
+      // Same topic: the server performs the edit atomically (X-Replaces) —
+      // publishes the copy, deletes the original, keeps its author and
+      // thread, and moves an agent's claim. Nothing is lost if it fails.
+      const replaceOnServer = !!editing && editing.topic === topic;
+      if (editing && !replaceOnServer) {
         await apiFetch(`/${editing.topic}/messages/${editing.id}`, { method: 'DELETE' });
       }
       const headers = {};
@@ -2581,7 +2572,7 @@ async function sendMessage() {
       if (tags) headers['X-Tags'] = tags;
       headers['X-Markdown'] = '1';
       headers['X-Priority'] = priority;
-      if (editing) Object.assign(headers, republishHeaders(original || { id: editing.id }));
+      if (replaceOnServer) headers['X-Replaces'] = editing.id;
       const res = await apiFetch(`/${topic}`, {
         method: 'POST',
         headers,

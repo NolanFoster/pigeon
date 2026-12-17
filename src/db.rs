@@ -20,7 +20,12 @@ const MESSAGE_COLUMNS: &str = "id, topic, title, message, priority, tags, click,
 /// with a lower seq, so a reader that has seen seq N has seen everything <= N.
 /// (Allocating the number in one statement and inserting in another would let
 /// two concurrent publishers commit out of order.)
-pub async fn insert_message(db: &D1Database, msg: &Message) -> Result<i64> {
+///
+/// With `replaces`, the same transaction also performs an edit: it deletes the
+/// replaced message and moves what hangs off it to the new id — an agent's
+/// claim, the replies threaded under it, and its completion markers (whose
+/// body is the task id). See `PublishInput::replaces`.
+pub async fn insert_message(db: &D1Database, msg: &Message, replaces: Option<&str>) -> Result<i64> {
     let bump = db
         .prepare(
             "INSERT INTO topic_seq (topic, last_seq) VALUES (?1, 1)
@@ -48,7 +53,32 @@ pub async fn insert_message(db: &D1Database, msg: &Message) -> Result<i64> {
         msg.reply_to.as_deref().map_or(JsValue::NULL, JsValue::from_str),
         JsValue::from(msg.created_at as f64),
     ])?;
-    let results = db.batch(vec![bump, insert]).await?;
+    let mut statements = vec![bump, insert];
+    if let Some(old) = replaces {
+        let binds = [JsValue::from_str(&msg.topic), JsValue::from_str(old), JsValue::from_str(&msg.id)];
+        statements.push(
+            db.prepare("DELETE FROM messages WHERE topic = ?1 AND id = ?2").bind(&binds[..2])?,
+        );
+        statements.push(
+            db.prepare("UPDATE task_claims SET task_id = ?3 WHERE topic = ?1 AND task_id = ?2")
+                .bind(&binds)?,
+        );
+        statements.push(
+            db.prepare("UPDATE messages SET reply_to = ?3 WHERE topic = ?1 AND reply_to = ?2")
+                .bind(&binds)?,
+        );
+        statements.push(
+            db.prepare(&format!(
+                "UPDATE messages SET message = ?3
+                 WHERE topic = ?1 AND id != ?3 AND {} AND {} AND {} = ?2",
+                has_tag("messages", "todo"),
+                has_tag("messages", "done"),
+                marker_ref("messages"),
+            ))
+            .bind(&binds)?,
+        );
+    }
+    let results = db.batch(statements).await?;
     #[derive(serde::Deserialize)]
     struct SeqRow {
         seq: i64,
@@ -193,20 +223,6 @@ fn has_tag(alias: &str, tag: &str) -> String {
 // JavaScript's String.trim() strips (the UI reads markers that way).
 fn marker_ref(alias: &str) -> String {
     format!("trim({alias}.message, ' ' || char(9, 10, 13))")
-}
-
-/// Move what hangs off an edited message to its replacement: an agent's claim
-/// on it and the replies threaded under it. One batch, one transaction.
-pub async fn rekey_replaced_message(db: &D1Database, topic: &str, old: &str, new: &str) -> Result<()> {
-    let binds = [JsValue::from_str(topic), JsValue::from_str(old), JsValue::from_str(new)];
-    db.batch(vec![
-        db.prepare("UPDATE task_claims SET task_id = ?3 WHERE topic = ?1 AND task_id = ?2")
-            .bind(&binds)?,
-        db.prepare("UPDATE messages SET reply_to = ?3 WHERE topic = ?1 AND reply_to = ?2")
-            .bind(&binds)?,
-    ])
-    .await?;
-    Ok(())
 }
 
 /// Drop lapsed claims on a topic. They are already ignored everywhere; this
@@ -362,8 +378,9 @@ pub struct Task {
 /// completion markers), oldest first, after the `after` seq cursor, filtered
 /// by status. Returns `(tasks, has_more)`.
 ///
-/// Markers are aggregated once per call (the `markers` CTE) and joined, so the
-/// cost is one pass over the topic rather than one per task.
+/// Markers are aggregated once per call (the `markers` CTE) and probed with
+/// IN / an equality lookup, which SQLite serves from an automatic index on the
+/// materialized CTE — not a scan of every marker per task.
 pub async fn list_tasks(
     db: &D1Database,
     topic: &str,
@@ -390,11 +407,11 @@ pub async fn list_tasks(
              SELECT m.id, m.topic, m.title, m.message, m.priority, m.tags, m.click, m.image,
                     m.markdown, m.language, m.seq, m.author, m.reply_to, m.created_at,
                     c.claimed_by, c.expires_at AS claim_expires_at,
-                    (mk.ref IS NOT NULL) AS done,
+                    (m.id IN (SELECT ref FROM markers)) AS done,
                     (SELECT f.author FROM messages f
-                      WHERE f.topic = ?1 AND f.seq = mk.first_seq) AS completed_by
+                      WHERE f.topic = ?1
+                        AND f.seq = (SELECT first_seq FROM markers WHERE ref = m.id)) AS completed_by
              FROM messages m
-             LEFT JOIN markers mk ON mk.ref = m.id
              LEFT JOIN task_claims c
                     ON c.topic = m.topic AND c.task_id = m.id AND c.expires_at > ?2
              WHERE m.topic = ?1 AND m.seq > ?3 AND {mt} AND NOT {md}

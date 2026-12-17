@@ -259,41 +259,86 @@ test('a claim racing a completion never leaves both sides believing they won', a
   }
 });
 
-test('editing a task in the web UI keeps its claim, author and thread', async ({ request, baseURL }) => {
+test('X-Replaces edits atomically: claim, author, thread and completion follow the copy', async ({ request, baseURL }) => {
   const topic = board('edit');
-  const { id } = await ok(request, baseURL, topic, 'create_task', { title: 'Ship it', author: 'planner' });
+  const author = 'Planner 🐦 Zoë';
+  const { id: parent } = await ok(request, baseURL, topic, 'post_message', { body: 'root' });
+  const { id } = await ok(request, baseURL, topic, 'create_task', { title: 'Ship it', author });
   await ok(request, baseURL, topic, 'claim_task', { id, author: 'A' });
   const reply = await ok(request, baseURL, topic, 'post_message', { body: 'on it', reply_to: id });
 
-  // Compose-box edit: DELETE the old id first, then publish the copy.
-  await request.delete(`${baseURL}/${topic}/messages/${id}`);
-  const res = await request.post(`${baseURL}/${topic}`, {
-    headers: { 'X-Tags': 'todo', 'X-Title': 'Ship it v2', 'X-Author': 'planner', 'X-Replaces': id },
-    data: 'Ship it v2',
-  });
-  expect(res.ok()).toBeTruthy();
-  const newId = res.headers()['x-message-id'];
+  // What the web UI now sends: the new content and X-Replaces only. Author
+  // (which a browser cannot put in a header) and thread come from the old row.
+  const edit = async (oldId, body) => {
+    const res = await request.post(`${baseURL}/${topic}`, {
+      headers: { 'X-Tags': 'todo', 'X-Title': body, 'X-Replaces': oldId }, data: body,
+    });
+    expect(res.ok(), await res.text()).toBeTruthy();
+    return res.headers()['x-message-id'];
+  };
+  const v2 = await edit(id, 'Ship it v2');
 
+  const old = await call(request, baseURL, topic, 'get_message', { id });
+  expect(old.isError, 'the original is deleted by the edit').toBe(true);
   const claimed = await ok(request, baseURL, topic, 'list_tasks', { status: 'claimed' });
-  expect(claimed.tasks.map((t) => [t.id, t.claimed_by, t.author])).toEqual([[newId, 'A', 'planner']]);
-  expect((await ok(request, baseURL, topic, 'list_tasks', {})).tasks).toEqual([]);
-  const moved = await ok(request, baseURL, topic, 'get_message', { id: reply.id });
-  expect(moved.reply_to).toBe(newId);
-  await ok(request, baseURL, topic, 'complete_task', { id: newId, author: 'A' });
+  expect(claimed.tasks.map((t) => [t.id, t.claimed_by, t.author])).toEqual([[v2, 'A', author]]);
+  expect((await ok(request, baseURL, topic, 'get_message', { id: reply.id })).reply_to).toBe(v2);
 
-  // Markdown-checkbox edit: publish the copy first, then DELETE. Editing a
-  // reply whose parent is gone drops the link rather than failing the edit.
-  const { id: t2 } = await ok(request, baseURL, topic, 'create_task', { title: 'Two' });
-  await ok(request, baseURL, topic, 'claim_task', { id: t2, author: 'B' });
-  const res2 = await request.post(`${baseURL}/${topic}`, {
-    headers: { 'X-Tags': 'todo', 'X-Replaces': t2, 'X-Reply-To': id },
-    data: '- [x] Two',
+  // Edit a completed task: it stays complete (the marker follows it).
+  await ok(request, baseURL, topic, 'complete_task', { id: v2, author: 'A', result: 'shipped' });
+  const v3 = await edit(v2, 'Ship it v3');
+  const done = await ok(request, baseURL, topic, 'list_tasks', { status: 'done' });
+  expect(done.tasks.map((t) => [t.id, t.completed_by])).toEqual([[v3, 'A']]);
+  const poll = await (await request.get(`${baseURL}/${topic}/json?since=all`)).json();
+  expect(poll.filter((m) => m.tags === 'todo,done').map((m) => m.message)).toEqual([v3]);
+
+  // A reply edited after its parent was deleted keeps working; the link drops.
+  const r2 = await ok(request, baseURL, topic, 'post_message', { body: 'child', reply_to: parent });
+  await request.delete(`${baseURL}/${topic}/messages/${parent}`);
+  const res = await request.post(`${baseURL}/${topic}`, { headers: { 'X-Replaces': r2.id }, data: 'child v2' });
+  expect(res.ok()).toBeTruthy();
+  const child = await ok(request, baseURL, topic, 'get_message', { id: res.headers()['x-message-id'] });
+  expect(child.reply_to).toBeUndefined();
+});
+
+test('a failed completion does not leave the task claimed or shorten a lease', async ({ request, baseURL }) => {
+  const topic = board('failcomplete');
+  const { id } = await ok(request, baseURL, topic, 'create_task', { title: 'x'.repeat(1020) });
+  const tooBig = await call(request, baseURL, topic, 'complete_task', { id, author: 'B', result: 'r'.repeat(9000) });
+  expect(tooBig.isError).toBe(true);
+  expect((await ok(request, baseURL, topic, 'list_tasks', {})).tasks.map((t) => t.id)).toEqual([id]);
+
+  const held = await ok(request, baseURL, topic, 'claim_task', { id, author: 'A', lease_seconds: 7200 });
+  const again = await call(request, baseURL, topic, 'complete_task', { id, author: 'A', result: 'r'.repeat(9000) });
+  expect(again.isError).toBe(true);
+  const claimed = await ok(request, baseURL, topic, 'list_tasks', { status: 'claimed' });
+  expect(claimed.tasks[0]).toMatchObject({ claimed_by: 'A', claim_expires_at: held.expires_at });
+
+  // A task title at the cap still completes: the "Done: …" result title is cut.
+  const done = await ok(request, baseURL, topic, 'complete_task', { id, author: 'A', result: 'ok' });
+  expect(done.completed).toBe(true);
+});
+
+test('a person ticking a box in an agent task keeps the agent, its claim and its thread', async ({ page, request, baseURL }) => {
+  const topic = board('ui');
+  const { id } = await ok(request, baseURL, topic, 'create_task', {
+    title: 'Checklist', body: '- [ ] first\n- [ ] second', author: 'Agent 🐦',
   });
-  expect(res2.ok()).toBeTruthy();
-  await request.delete(`${baseURL}/${topic}/messages/${t2}`);
-  const t2New = res2.headers()['x-message-id'];
-  const all = await ok(request, baseURL, topic, 'list_tasks', { status: 'claimed' });
-  expect(all.tasks.map((t) => [t.id, t.claimed_by])).toEqual([[t2New, 'B']]);
+  await ok(request, baseURL, topic, 'claim_task', { id, author: 'A' });
+
+  await page.goto('/');
+  await page.locator('#topic-input').fill(topic);
+  await page.locator('#subscribe-btn').click();
+  const card = page.locator('.message-card', { hasText: 'Checklist' });
+  await expect(card).toBeVisible({ timeout: 15_000 });
+  await card.locator('.md-task-checkbox').first().click();
+  await expect(card.locator('.md-task-checkbox').first()).toBeChecked();
+
+  await expect.poll(async () => {
+    const r = await ok(request, baseURL, topic, 'list_tasks', { status: 'claimed' });
+    return r.tasks.map((t) => [t.id !== id, t.author, t.claimed_by, t.body]);
+  }).toEqual([[true, 'Agent 🐦', 'A', '- [x] first\n- [ ] second']]);
+  await expect(page.locator('.message-card', { hasText: 'Checklist' })).toHaveCount(1);
 });
 
 test('tags with spaces match the way the web UI reads them', async ({ request, baseURL }) => {

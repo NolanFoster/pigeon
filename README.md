@@ -50,13 +50,16 @@ curl -H "X-Markdown: 1" \
 | `X-Language` | BCP 47 language tag for the message (`en-GB`) | — | one tag, ≤35 chars |
 | `X-Author` | Who posted it (a display label, not verified) | — | 64 bytes, no control chars |
 | `X-Reply-To` | Id of a message on the same topic that this answers | — | must exist (400 `reply_to not found`) |
-| `X-Replaces` | Id of the message this one is an edit of: an agent's claim and the replies under it move to the new id (the web UI's edit sends it) | — | a message id |
+| `X-Replaces` | Id of a message on the same topic that this one is an edit of. In one transaction the original is deleted; its author and `reply_to` carry over unless restated; and its claim, replies and completion markers move to the new id. The web UI's edit sends it | — | a message id |
 
 > **Lock Screen copy.** The Lock Screen may rewrite your notification (Apple
 > Intelligence / Chrome on-device ML). Put the fact in `X-Title` (≤50
 > characters): `disk2 backup failed`, not `Pigeon` or the topic name. The body
 > is one supporting detail. Priority 5 still breaks quiet hours and
 > skip-collapse; it will not stop the summarizer from condensing a vague title.
+
+Tags are stored normalized: each tag is trimmed and they are joined by a bare
+comma, so `X-Tags: a, b` reads back as `"a,b"`. Split on `,` and trim.
 
 Over-limit titles and tags are rejected with HTTP 400 (`title too long` /
 `tags too long`) rather than silently truncated — a publisher who set them
@@ -332,7 +335,7 @@ Ticking a task never reorders the list. That matters because an edit — includi
 
 ### Editing messages
 
-Each message card has an edit (pencil) button. Editing pre-fills the compose box with the message's title, tags, priority, and body; saving deletes the original via `DELETE /:topic/messages/:id` and publishes the new one. WebSocket subscribers receive a `{"deleted": true, "id": "..."}` event so all open clients update in real time.
+Each message card has an edit (pencil) button. Editing pre-fills the compose box with the message's title, tags, priority, and body; saving publishes the new one with `X-Replaces: <old id>`, which deletes the original in the same transaction (encrypted topics delete it via `DELETE /:topic/messages/:id`). WebSocket subscribers receive a `{"deleted": true, "id": "..."}` event so all open clients update in real time.
 
 ## Self-Hosting
 
