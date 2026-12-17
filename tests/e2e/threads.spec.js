@@ -63,6 +63,7 @@ test('replying from a card threads the message and links back to its parent', as
   await expect(parent).toBeFocused();
 
   // A plain message sent afterwards is not part of the thread.
+  await page.locator('#compose-fab').click();
   await page.evaluate(() => editor.setMarkdown('Unrelated note'));
   await page.locator('#send-btn').click();
   const plain = page.locator('.message-card', { hasText: 'Unrelated note' });
@@ -83,6 +84,7 @@ test('Escape cancels a reply, and editing replaces it', async ({ page, request, 
   await expectComposerFocused(page);
   await page.keyboard.press('Escape');
   await expect(banner).toBeHidden();
+  await expect(page.locator('.compose')).toBeHidden();
   // Focus goes back to the button that opened the reply.
   await expect(card.locator('.reply-btn')).toBeFocused();
 

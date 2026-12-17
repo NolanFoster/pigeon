@@ -150,13 +150,17 @@ code, pre {
 .container {
   max-width: 640px;
   margin: 0 auto;
-  /* Respect the notch / home indicator when installed to the Home Screen.
-     max() keeps the original padding as the floor. */
+  /* Respect the notch / home indicator when installed to the Home Screen, and
+     leave breathing room at the bottom so the + FAB doesn't obscure content. */
   padding:
     max(2rem, env(safe-area-inset-top))
     max(1rem, env(safe-area-inset-right))
-    max(2rem, env(safe-area-inset-bottom))
+    max(5.5rem, calc(4.5rem + env(safe-area-inset-bottom)))
     max(1rem, env(safe-area-inset-left));
+}
+
+body.compose-open .container {
+  padding-bottom: max(var(--compose-drawer-clearance, 520px), calc(4.5rem + env(safe-area-inset-bottom)));
 }
 
 .offline-history-notice {
@@ -953,9 +957,29 @@ button.msg-reply-ref:focus-visible {
 }
 
 .compose-slot .compose {
-  position: relative; /* inline edit form — don't let it stick to the viewport */
-  border-left: 3px solid var(--color-accent-green);
+  position: relative; /* inline edit form — keep in flow rather than fixed drawer */
+  left: auto;
+  bottom: auto;
+  z-index: auto;
+  width: auto;
+  max-height: none;
+  overflow-y: visible;
+  margin-top: 0.75rem;
+  padding: 1.25rem;
   padding-left: 0.75rem;
+  border-radius: var(--radius-xl);
+  border: 1px solid var(--color-border);
+  border-left: 3px solid var(--color-accent-green);
+  box-shadow: var(--shadow-card);
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: none;
+  transition: box-shadow var(--dur-med) var(--ease-out), border-color var(--dur-med) var(--ease-out);
+}
+
+.compose-slot .compose-drawer-header {
+  display: none;
 }
 
 .compose-edit-banner {
@@ -1214,22 +1238,123 @@ button.msg-reply-ref:focus-visible {
 }
 
 .compose {
-  /* Pinned to the viewport bottom so the primary "Send" action stays reachable
-     no matter how long the message list grows. */
-  position: sticky;
+  /* Collapsible bottom drawer: stays hidden out of the way behind the + FAB
+     until opened for composing or replying (or transplanted into .compose-slot
+     for inline editing). */
+  position: fixed;
+  left: 50%;
   bottom: 0;
-  z-index: 30;
-  margin-top: 1.25rem;
+  z-index: 40;
+  width: min(640px, 100vw);
+  max-height: calc(100dvh - max(1.5rem, env(safe-area-inset-top)));
+  overflow-y: auto;
+  overscroll-behavior: contain;
   display: flex;
   flex-direction: column;
   gap: 0.75rem;
   background: color-mix(in srgb, var(--color-primary) 3%, var(--color-surface));
-  padding: 1.25rem;
+  padding: 1rem 1.25rem;
   padding-bottom: max(1.25rem, env(safe-area-inset-bottom));
-  border-radius: var(--radius-xl);
-  box-shadow: var(--shadow-card);
+  border-radius: var(--radius-xl) var(--radius-xl) 0 0;
+  box-shadow: var(--shadow-card-hover), 0 -10px 30px -10px rgba(0, 0, 0, 0.22);
   border: 1px solid var(--color-border);
-  transition: box-shadow var(--dur-med) var(--ease-out), border-color var(--dur-med) var(--ease-out);
+  border-bottom: none;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translate(-50%, 100%);
+  transition: transform var(--dur-med) var(--ease-out),
+              opacity var(--dur-med) var(--ease-out),
+              visibility 0s linear var(--dur-med),
+              box-shadow var(--dur-med) var(--ease-out),
+              border-color var(--dur-med) var(--ease-out);
+}
+
+.compose.is-open {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: translate(-50%, 0);
+  transition: transform var(--dur-med) var(--ease-out),
+              opacity var(--dur-med) var(--ease-out),
+              visibility 0s linear 0s,
+              box-shadow var(--dur-med) var(--ease-out),
+              border-color var(--dur-med) var(--ease-out);
+}
+
+.compose-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin: -0.25rem -0.25rem 0 0;
+}
+
+.compose-drawer-title {
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--color-text-secondary);
+  letter-spacing: 0.01em;
+}
+
+.compose-close-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  border-radius: var(--radius-pill);
+  color: var(--color-text-secondary);
+  transition: background var(--dur-fast) var(--ease-out),
+              color var(--dur-fast) var(--ease-out);
+}
+
+.compose-close-btn:hover {
+  background: color-mix(in srgb, var(--color-primary) 10%, transparent);
+  color: var(--color-primary);
+}
+
+.compose-fab {
+  position: fixed;
+  right: max(1.25rem, env(safe-area-inset-right));
+  bottom: max(1.25rem, env(safe-area-inset-bottom));
+  z-index: 35;
+  width: 56px;
+  height: 56px;
+  border-radius: 50%;
+  background: var(--color-primary);
+  color: var(--color-bg);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: var(--shadow-lg);
+  border: 1px solid color-mix(in srgb, var(--color-primary-dark) 40%, transparent);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out),
+              transform var(--dur-fast) var(--ease-out),
+              box-shadow var(--dur-fast) var(--ease-out);
+}
+
+.compose-fab:hover {
+  background: var(--color-primary-dark);
+  transform: translateY(-2px);
+  box-shadow: var(--shadow-card-hover);
+}
+
+.compose-fab:active {
+  transform: translateY(0) scale(0.96);
+}
+
+.compose-fab.has-draft::after {
+  content: "";
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--color-accent-green);
+  border: 2px solid var(--color-bg);
 }
 
 .compose:focus-within {
@@ -1541,10 +1666,21 @@ button.msg-reply-ref:focus-visible {
   .message-card:hover { transform: none; }
   .topic-tab.active { transform: none; }
   .tag-chip:hover { transform: none; }
+  .compose-fab:hover { transform: none; }
 }
 
 @media (max-width: 480px) {
-  .container { padding: 1rem; }
+  .container {
+    padding:
+      max(1rem, env(safe-area-inset-top))
+      max(1rem, env(safe-area-inset-right))
+      max(5.5rem, calc(4.5rem + env(safe-area-inset-bottom)))
+      max(1rem, env(safe-area-inset-left));
+  }
+  .compose {
+    padding: 0.85rem 1rem;
+    padding-bottom: max(1rem, env(safe-area-inset-bottom));
+  }
   .topics-header { flex-direction: column; gap: 0.5rem; align-items: flex-start; }
   .input-group { flex-direction: column; }
   .input-group button { width: 100%; }

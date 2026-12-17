@@ -473,11 +473,14 @@ test('a failed publish reports the error and keeps the composed text', async ({ 
       ? route.fulfill({ status: 500, body: 'nope' })
       : route.continue());
 
+  await page.locator('#compose-fab').click();
+  await expect(page.locator('.compose')).toBeVisible();
   await page.evaluate(() => editor.setMarkdown('this should survive'));
   await page.locator('#send-btn').click();
 
   await expect(page.locator('.toast-error')).toContainText("Couldn't send your message");
-  // The draft used to be discarded even when the publish failed.
+  // The drawer stays open and keeps the draft when the publish fails.
+  await expect(page.locator('.compose')).toBeVisible();
   await expect.poll(() => page.evaluate(() => editor.getMarkdown()))
     .toBe('this should survive');
 });
@@ -623,21 +626,53 @@ test('untitled messages lead with their body instead of the topic name', async (
   await expect(card.locator('.msg-body')).toHaveText('Body with no title');
 });
 
-test('the composer is pinned to the bottom and the docs panel is collapsible', async ({ page }) => {
+test('the composer tucks behind the bottom-right plus button and opens as a bottom drawer', async ({ page }) => {
   await page.goto('/');
 
-  // Subscribe so the messages section (and the composer inside it) is shown.
+  // Subscribe so the messages section is shown.
   const topic = `smoke-compose-${Date.now()}`;
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
   await expect(page.locator('.topic-tab.active')).toContainText(topic);
-  await expect(page.locator('.compose')).toBeVisible();
 
-  // The compose box is the primary action — it must stay anchored so a long
-  // message list can't bury it (issue: "compose box is buried below an
-  // unbounded message list").
-  await expect(page.locator('.compose')).toHaveCSS('position', 'sticky');
-  await expect(page.locator('.compose')).toHaveCSS('bottom', '0px');
+  // By default, the composer stays hidden out of the way and a + button sits
+  // in the bottom-right corner.
+  const fab = page.locator('#compose-fab');
+  const compose = page.locator('.compose');
+  await expect(fab).toBeVisible();
+  await expect(compose).toBeHidden();
+  await expect(fab).toHaveCSS('position', 'fixed');
+  const box = await fab.boundingBox();
+  const vp = page.viewportSize();
+  expect(box.x + box.width).toBeGreaterThan(vp.width - 40);
+  expect(box.y + box.height).toBeGreaterThan(vp.height - 40);
+
+  // Clicking + opens the bottom drawer and hides the FAB so it never covers Send.
+  await fab.click();
+  await expect(compose).toBeVisible();
+  await expect(compose).toHaveCSS('position', 'fixed');
+  await expect(compose).toHaveCSS('bottom', '0px');
+  await expect(fab).toBeHidden();
+
+  // Closing the drawer preserves any draft and marks the FAB with a draft dot.
+  await page.locator('#compose-title').fill('Half-written thought');
+  await page.locator('#compose-close-btn').click();
+  await expect(compose).toBeHidden();
+  await expect(fab).toBeVisible();
+  await expect(fab).toBeFocused();
+  await expect(fab).toHaveClass(/has-draft/);
+
+  // Re-opening restores the draft, and sending tucks the drawer back away.
+  await fab.click();
+  await expect(compose).toBeVisible();
+  await expect(page.locator('#compose-title')).toHaveValue('Half-written thought');
+  await page.evaluate(() => editor.setMarkdown('Ready to send'));
+  await page.locator('#send-btn').click();
+  await expect(page.locator('.message-card', { hasText: 'Ready to send' })).toBeVisible({ timeout: 15_000 });
+  await expect(compose).toBeHidden();
+  await expect(fab).toBeVisible();
+  await expect(fab).toBeFocused();
+  await expect(fab).not.toHaveClass(/has-draft/);
 
   // The curl examples are out of the main scroll flow: collapsed by default,
   // expandable on demand.
