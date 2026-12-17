@@ -33,9 +33,13 @@ pub async fn insert_message(db: &D1Database, msg: &Message, replaces: Option<&st
         )
         .bind(&[JsValue::from_str(&msg.topic)])?;
     let insert = db.prepare(
-        "INSERT INTO messages (id, topic, title, message, priority, tags, click, image, markdown, language, author, reply_to, created_at, seq)
+        "INSERT INTO messages (id, topic, title, message, priority, tags, click, image, markdown, language, author, reply_to, created_at, seq, posted_seq)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
-                 (SELECT last_seq FROM topic_seq WHERE topic = ?2))
+                 (SELECT last_seq FROM topic_seq WHERE topic = ?2),
+                 -- An edit under the same author keeps the original's posting
+                 -- position (see migration 0010); a new post leaves it NULL.
+                 (SELECT COALESCE(posted_seq, seq) FROM messages
+                   WHERE topic = ?2 AND id = ?14 AND author IS ?11))
          RETURNING seq",
     );
     let insert = insert.bind(&[
@@ -52,6 +56,7 @@ pub async fn insert_message(db: &D1Database, msg: &Message, replaces: Option<&st
         msg.author.as_deref().map_or(JsValue::NULL, JsValue::from_str),
         msg.reply_to.as_deref().map_or(JsValue::NULL, JsValue::from_str),
         JsValue::from(msg.created_at as f64),
+        replaces.map_or(JsValue::NULL, JsValue::from_str),
     ])?;
     let mut statements = vec![bump, insert];
     if let Some(old) = replaces {
@@ -148,10 +153,14 @@ pub async fn get_messages_by_seq(
     Ok((messages, has_more))
 }
 
-/// The seq of `author`'s most recent message on the topic, if they have
-/// posted. A returning agent reads everything after it: what it missed.
+/// Where `author` last posted on the topic, if they have. A returning agent
+/// reads everything after it: what it missed. Edits that kept the author
+/// count at the original's position (`posted_seq`), so someone else editing
+/// the agent's message doesn't move this past messages it never read.
 pub async fn last_seq_by_author(db: &D1Database, topic: &str, author: &str) -> Result<Option<i64>> {
-    db.prepare("SELECT MAX(seq) AS s FROM messages WHERE topic = ?1 AND author = ?2")
+    db.prepare(
+        "SELECT MAX(COALESCE(posted_seq, seq)) AS s FROM messages WHERE topic = ?1 AND author = ?2",
+    )
         .bind(&[JsValue::from_str(topic), JsValue::from_str(author)])?
         .first::<Option<i64>>(Some("s"))
         .await

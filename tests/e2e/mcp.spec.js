@@ -528,3 +528,52 @@ test('an X-Replaces edit tells open clients which message replaced the old one',
   await expect.poll(() => page.evaluate(() => window.__seen.find((m) => m.deleted)))
     .toEqual({ deleted: true, id: oldId, topic, replaced_by: newId });
 });
+
+test("resume: a person editing an absent agent's message doesn't move its cursor", async ({ request, baseURL }) => {
+  const topic = board('resume-edit');
+  const left = await ok(request, baseURL, topic, 'post_message', { body: 'signing off', author: 'w1' });
+  await ok(request, baseURL, topic, 'post_message', { body: 'w1: new instructions', author: 'coordinator' });
+
+  // The web UI's edit sends only X-Replaces, so the copy inherits `w1`.
+  const edit = await request.post(`${baseURL}/${topic}`, { headers: { 'X-Replaces': left.id }, data: 'signing off (typo fixed)' });
+  expect(edit.ok()).toBeTruthy();
+
+  const back = await ok(request, baseURL, topic, 'resume', { author: 'w1' });
+  expect(back.cursor).toBe(left.seq);
+  const missed = await ok(request, baseURL, topic, 'read_messages', { after: back.cursor });
+  expect(missed.messages.map((m) => m.body)).toEqual(['w1: new instructions', 'signing off (typo fixed)']);
+
+  // A real new post by the agent still moves it.
+  const next = await ok(request, baseURL, topic, 'post_message', { body: 'back', author: 'w1' });
+  expect((await ok(request, baseURL, topic, 'resume', { author: 'w1' })).cursor).toBe(next.seq);
+});
+
+test('resume says when held or assigned tasks run past one page', async ({ request, baseURL }) => {
+  test.setTimeout(120_000);
+  const topic = board('resume-many');
+  const ids = [];
+  for (let i = 0; i < 101; i += 20) {
+    const batch = await Promise.all(Array.from({ length: Math.min(20, 101 - i) }, (_, j) =>
+      ok(request, baseURL, topic, 'create_task', { title: `T${i + j}`, tags: ['for-w1'], author: 'coordinator' })));
+    ids.push(...batch.map((t) => t.id));
+  }
+  let back = await ok(request, baseURL, topic, 'resume', { author: 'w1' });
+  expect(back.assigned_open_tasks).toHaveLength(100);
+  expect(back.assigned_open_tasks_has_more).toBe(true);
+  expect(back.held_tasks_has_more).toBe(false);
+  expect(back.next_step).toContain('list_tasks(tag: "for-w1"');
+
+  for (let i = 0; i < ids.length; i += 20) {
+    await Promise.all(ids.slice(i, i + 20).map((id) => ok(request, baseURL, topic, 'claim_task', { id, author: 'w1' })));
+  }
+  back = await ok(request, baseURL, topic, 'resume', { author: 'w1' });
+  expect(back.held_tasks).toHaveLength(100);
+  expect(back.held_tasks_has_more).toBe(true);
+  expect(back.assigned_open_tasks_has_more).toBe(false);
+  expect(back.next_step).toContain('claimed_by: "w1"');
+
+  // Following the hint reaches the last one.
+  const after = back.held_tasks[99].seq;
+  const rest = await ok(request, baseURL, topic, 'list_tasks', { status: 'claimed', claimed_by: 'w1', after });
+  expect(rest.tasks).toHaveLength(1);
+});
