@@ -1159,25 +1159,45 @@ async fn resume(ctx: &RouteContext<Context>, topic: &str, args: Value) -> ToolRe
     let d1 = ctx.env.d1("DB").map_err(internal)?;
     let now = now_secs();
     let last = db::last_seq_by_author(&d1, topic, &who).await.map_err(internal)?;
-    let (held, _) = db::list_tasks(&d1, topic, TaskStatus::Claimed, now, 0, READ_LIMIT_MAX, None, Some(&who))
-        .await
-        .map_err(internal)?;
+    let (held, held_more) =
+        db::list_tasks(&d1, topic, TaskStatus::Claimed, now, 0, READ_LIMIT_MAX, None, Some(&who))
+            .await
+            .map_err(internal)?;
     // A name with a comma can't be a single `for-<name>` tag, so nothing can
     // be assigned to it that way.
-    let assigned = if who.contains(',') {
-        Vec::new()
+    let assigned_tag = format!("for-{who}");
+    let (assigned, assigned_more) = if who.contains(',') {
+        (Vec::new(), false)
     } else {
-        let assigned_tag = format!("for-{who}");
         db::list_tasks(&d1, topic, TaskStatus::Open, now, 0, READ_LIMIT_MAX, Some(&assigned_tag), None)
             .await
             .map_err(internal)?
-            .0
     };
+    let cursor_of = |tasks: &[db::Task]| tasks.last().and_then(|t| t.message.seq).unwrap_or(0);
     let mut v = json!({
         "author": who,
         "held_tasks": held.iter().map(task_json).collect::<Vec<_>>(),
+        "held_tasks_has_more": held_more,
         "assigned_open_tasks": assigned.iter().map(task_json).collect::<Vec<_>>(),
+        "assigned_open_tasks_has_more": assigned_more,
     });
+    // Both lists stop at READ_LIMIT_MAX. Say how to fetch the rest, so no held
+    // lease lapses unseen.
+    let mut more = Vec::new();
+    if held_more {
+        more.push(format!(
+            "you hold more tasks than listed: page with list_tasks(status: \"claimed\", \
+claimed_by: \"{who}\", after: {})",
+            cursor_of(&held)
+        ));
+    }
+    if assigned_more {
+        more.push(format!(
+            "more tasks are assigned to you than listed: page with list_tasks(tag: \"{assigned_tag}\", \
+after: {})",
+            cursor_of(&assigned)
+        ));
+    }
     match last {
         Some(seq) => {
             v["cursor"] = json!(seq);
@@ -1193,6 +1213,10 @@ renew the claims in held_tasks you are still working on (claim_task) and release
 newest messages with read_messages and introduce yourself with a `hello` message"
             );
         }
+    }
+    if !more.is_empty() {
+        let step = v["next_step"].as_str().unwrap_or_default().to_string();
+        v["next_step"] = json!(format!("{step}. Also: {}", more.join("; ")));
     }
     Ok(v)
 }
