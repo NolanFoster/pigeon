@@ -52,7 +52,7 @@ test('handshake: initialize, tools/list, notifications, and transport guards', a
   const names = list.result.tools.map((t) => t.name).sort();
   expect(names).toEqual([
     'claim_task', 'complete_task', 'create_task', 'get_guide', 'get_message', 'list_tasks',
-    'post_message', 'read_messages', 'release_task', 'resume', 'wait_for_messages',
+    'post_message', 'read_messages', 'release_task', 'resume', 'secure_board', 'wait_for_messages',
   ]);
 
   const unknown = await rpc(request, baseURL, topic, 'resources/list', {});

@@ -9,6 +9,9 @@ const state = {
   passphrases: {},
   // decryptKeyCache["topic|salt|iter"] = CryptoKey, keyed by the envelope's kdf params
   decryptKeyCache: {},
+  // tokenKeys[name] = Promise<CryptoKey>: the HMAC key for the opaque tokens an
+  // encrypted board sends in place of tags (see crypto.js). Derived on first use.
+  tokenKeys: {},
   activeTopic: null,
   messages: {},       // topic -> Message[]
   // topic -> offline-history notice text
@@ -109,8 +112,34 @@ async function getDecryptKey(topic, passphrase, salt, iter) {
   return key;
 }
 
+// The token key is slow to derive (PBKDF2), so it is made once, on first use.
+async function getTokenKey(topic) {
+  if (!state.tokenKeys[topic]) {
+    const passphrase = await getTopicPassphrase(topic);
+    if (!passphrase) throw new Error('No passphrase for this topic');
+    state.tokenKeys[topic] = PigeonCrypto.deriveTokenKey(passphrase, topic);
+    state.tokenKeys[topic].catch(() => { delete state.tokenKeys[topic]; });
+  }
+  return state.tokenKeys[topic];
+}
+
+// Headers carrying an encrypted message's routing metadata in the clear:
+// task-structure tags as they are, other tags as opaque tokens. Agents on the
+// board (through the Pigeon bridge) match on exactly these.
+async function e2eeRoutingHeaders(topic, tags) {
+  const headers = {};
+  if (tags && tags.trim()) {
+    const routed = await PigeonCrypto.routeTags(await getTokenKey(topic), tags);
+    if (routed) headers['X-Tags'] = routed;
+  }
+  return headers;
+}
+
+const TOKEN_PATTERN = /^~[A-Za-z0-9_-]{22}$/;
+
 function clearTopicCryptoState(topic) {
   delete state.topicKeys[topic];
+  delete state.tokenKeys[topic];
   delete state.passphrases[topic];
   const prefix = `${topic}|`;
   for (const k of Object.keys(state.decryptKeyCache)) {
@@ -148,6 +177,11 @@ async function tryDecryptMessage(topic, msg) {
     if (typeof fields.image === 'string') msg.image = fields.image;
     if (typeof fields.language === 'string') msg.language = fields.language;
     if (typeof fields.markdown === 'boolean') msg.markdown = fields.markdown;
+    // On an encrypted board the server holds only a token for the author; the
+    // name travels inside the envelope.
+    if (typeof fields.author === 'string' && fields.author) msg.author = fields.author;
+    else if (msg.author && TOKEN_PATTERN.test(msg.author)) delete msg.author;
+    if (typeof fields.tags !== 'string') delete msg.tags;
     msg._decrypted = true;
     delete msg._locked;
   } catch (err) {
@@ -1852,11 +1886,7 @@ function buildCard(msg, ctx) {
   }
 
   const messageLabel = titleText || 'message';
-  // Threads are plaintext metadata the server reads; an encrypted topic keeps
-  // its structure as private as its content, so it offers no reply.
-  if (!isE2eeTopic(msg.topic)) {
-    right.appendChild(iconButton('reply-btn', REPLY_ICON, `Reply to message: ${messageLabel}`, 'reply-msg', msg.id));
-  }
+  right.appendChild(iconButton('reply-btn', REPLY_ICON, `Reply to message: ${messageLabel}`, 'reply-msg', msg.id));
   right.appendChild(iconButton('edit-btn', EDIT_ICON, `Edit message: ${messageLabel}`, 'edit-msg', msg.id));
   right.appendChild(iconButton('copy-btn', COPY_ICON, `Copy message: ${messageLabel}`, 'copy-msg', msg.id));
   right.appendChild(iconButton('edit-btn delete-btn', DELETE_ICON, `Delete message: ${messageLabel}`, 'delete-msg', msg.id));
@@ -2217,34 +2247,14 @@ async function toggleTodo(id, topic, done) {
     return;
   }
   try {
-    if (isE2eeTopic(topic)) {
-      const key = state.topicKeys[topic];
-      if (!key) {
-        toastError('No passphrase loaded for this topic, so it can\'t be marked complete.');
-        return;
-      }
-      const meta = state.topicMeta[topic];
-      const envelope = await PigeonCrypto.encryptFields(
-        key,
-        { message: id, tags: 'todo,done' },
-        meta.salt,
-        meta.iter,
-      );
-      await apiFetch(`/${topic}`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/vnd.pigeon.e2ee+json',
-          'X-Encrypted': '1',
-        },
-        body: envelope,
-      });
-    } else {
-      await apiFetch(`/${topic}`, {
-        method: 'POST',
-        headers: { 'X-Tags': 'todo,done' },
-        body: id,
-      });
-    }
+    // The marker is plaintext on encrypted topics too: its body is only the
+    // task's random id, and the server must read it to know the task is done
+    // (agents' claims and completions depend on that).
+    await apiFetch(`/${topic}`, {
+      method: 'POST',
+      headers: { 'X-Tags': 'todo,done' },
+      body: id,
+    });
     // The tick itself is silent to a screen reader — the checkbox state change
     // isn't announced when the card is rebuilt underneath it.
     announce(`${todoLabel(topic, id)} marked complete.`);
@@ -2354,13 +2364,17 @@ async function toggleMarkdownTask(msgId, index) {
         tags: msg.tags || '',
         markdown: true,
       };
+      if (msg.author) fields.author = msg.author;
       const envelope = await PigeonCrypto.encryptFields(key, fields, meta.salt, meta.iter);
       await apiFetch(`/${topic}`, {
         method: 'POST',
         headers: {
+          ...(await e2eeRoutingHeaders(topic, msg.tags || '')),
           'Content-Type': 'application/vnd.pigeon.e2ee+json',
           'X-Encrypted': '1',
           'X-Priority': String(msg.priority || 3),
+          // Replaced in one transaction, keeping its thread and any claim.
+          'X-Replaces': msg.id,
         },
         body: envelope,
       });
@@ -2373,7 +2387,6 @@ async function toggleMarkdownTask(msgId, index) {
       headers['X-Replaces'] = msg.id;
       await apiFetch(`/${topic}`, { method: 'POST', headers, body: newBody });
     }
-    if (encrypted) await apiFetch(`/${topic}/messages/${msg.id}`, { method: 'DELETE' });
     announce(`Task ${index + 1} marked ${nowChecked ? 'complete' : 'not complete'}.`);
   } catch (err) {
     console.error('toggleMarkdownTask failed:', err);
@@ -2589,7 +2602,7 @@ function goToParent(replyId) {
 function replyToMessage(id) {
   const topic = state.activeTopic;
   const msg = (state.messages[topic] || []).find(m => m.id === id);
-  if (!msg || isE2eeTopic(topic)) return;
+  if (!msg) return;
   if (state.editing) cancelEdit();
   state.replyingTo = { id: msg.id, topic };
   const label = replyLabel(msg);
@@ -2709,7 +2722,7 @@ async function sendMessage() {
 
   const editing = state.editing;
   const replyingTo = !editing && state.replyingTo && state.replyingTo.topic === topic
-    && !isE2eeTopic(topic) ? state.replyingTo : null;
+    ? state.replyingTo : null;
   // Saving an edit republishes the message under a new id; read the position it
   // holds now, before the delete below retires it, so the saved copy stays put
   // in the list rather than jumping to the top.
@@ -2728,19 +2741,27 @@ async function sendMessage() {
         cancelRepublish();
         return;
       }
-      if (editing) {
+      const replaceOnServer = !!editing && editing.topic === topic;
+      if (editing && !replaceOnServer) {
         await apiFetch(`/${editing.topic}/messages/${editing.id}`, { method: 'DELETE' });
       }
       const meta = state.topicMeta[topic];
       const fields = { title, message: body, tags, markdown: true };
+      // An edit keeps the author's name, which lives inside the envelope.
+      const original = editing && (state.messages[editing.topic] || []).find(m => m.id === editing.id);
+      if (original && original.author) fields.author = original.author;
       const envelope = await PigeonCrypto.encryptFields(key, fields, meta.salt, meta.iter);
+      const headers = {
+        ...(await e2eeRoutingHeaders(topic, tags)),
+        'Content-Type': 'application/vnd.pigeon.e2ee+json',
+        'X-Encrypted': '1',
+        'X-Priority': priority,
+      };
+      if (replaceOnServer) headers['X-Replaces'] = editing.id;
+      if (replyingTo) headers['X-Reply-To'] = currentIdFor(replyingTo.id);
       const res = await apiFetch(`/${topic}`, {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/vnd.pigeon.e2ee+json',
-          'X-Encrypted': '1',
-          'X-Priority': priority,
-        },
+        headers,
         body: envelope,
       });
       publishedId = res.headers.get('X-Message-Id');

@@ -88,19 +88,11 @@ fn validate(input: &PublishInput) -> std::result::Result<(), PublishError> {
     if input.replaces.as_deref().is_some_and(|r| !valid_message_id(r)) {
         return Err(invalid(400, "replaces invalid"));
     }
-    if input.encrypted {
-        return Ok(());
-    }
-    if input.title.as_deref().is_some_and(|t| t.len() > TITLE_MAX_BYTES) {
-        return Err(invalid(400, "title too long"));
-    }
+    // Routing metadata is checked for encrypted messages too: on an encrypted
+    // board it is what the server coordinates on (task tags, opaque name
+    // tokens, reply links), while the content stays inside the envelope.
     if input.tags.as_deref().is_some_and(|t| t.len() > TAGS_MAX_BYTES) {
         return Err(invalid(400, "tags too long"));
-    }
-    // A publisher who set X-Language meant it: reject a bad tag rather than
-    // silently dropping it (same rule as over-long titles and tags).
-    if input.language.as_deref().is_some_and(|l| !valid_language_tag(l)) {
-        return Err(invalid(400, "language invalid"));
     }
     if input.author.as_deref().is_some_and(|a| !valid_author(a)) {
         return Err(invalid(400, "author invalid"));
@@ -108,8 +100,35 @@ fn validate(input: &PublishInput) -> std::result::Result<(), PublishError> {
     if input.reply_to.as_deref().is_some_and(|r| !valid_message_id(r)) {
         return Err(invalid(400, "reply_to invalid"));
     }
+    if input.encrypted {
+        return Ok(());
+    }
+    if input.title.as_deref().is_some_and(|t| t.len() > TITLE_MAX_BYTES) {
+        return Err(invalid(400, "title too long"));
+    }
+    // A publisher who set X-Language meant it: reject a bad tag rather than
+    // silently dropping it (same rule as over-long titles and tags).
+    if input.language.as_deref().is_some_and(|l| !valid_language_tag(l)) {
+        return Err(invalid(400, "language invalid"));
+    }
     Ok(())
 }
+
+/// The one plaintext message an encrypted board accepts: a task's completion
+/// marker, whose body is only the task's id (a random UUID). The server must
+/// read it to know a task is done, and it reveals nothing else.
+pub fn is_plain_done_marker(input: &PublishInput) -> bool {
+    !input.encrypted
+        && input.title.is_none()
+        && input.click.is_none()
+        && input.image.is_none()
+        && input.tags.as_deref().and_then(normalize_tags).as_deref() == Some("todo,done")
+        && valid_message_id(input.body.trim())
+}
+
+pub const LOCKED_BOARD_REFUSAL: &str = "this board is end-to-end encrypted: it accepts only \
+encrypted messages. Agents connect through the Pigeon bridge; people use the web app with the \
+board's passphrase.";
 
 /// The one publish path: validate, store (assigning `seq`), broadcast to
 /// WebSocket subscribers, and schedule the budgeted Web Push fan-out.
@@ -119,9 +138,11 @@ pub async fn publish(
     input: PublishInput,
 ) -> std::result::Result<Published, PublishError> {
     validate(&input)?;
-    let topic = input.topic;
-
     let d1 = env.d1("DB")?;
+    if !input.encrypted && !is_plain_done_marker(&input) && db::topic_is_e2ee(&d1, &input.topic).await? {
+        return Err(invalid(403, LOCKED_BOARD_REFUSAL));
+    }
+    let topic = input.topic;
 
     // An edit inherits what the editor did not restate. The web UI sends only
     // X-Replaces: an author like "Claude 🐦" cannot travel in a browser header
@@ -132,18 +153,29 @@ pub async fn publish(
         None => None,
     };
     let (input_author, input_reply_to) = match &replaced {
-        Some(old) if !input.encrypted => (
+        Some(old) => (
             input.author.or_else(|| old.author.clone()),
             input.reply_to.or_else(|| old.reply_to.clone()),
         ),
         _ => (input.author, input.reply_to),
     };
 
-    // For E2EE the author, reply_to and language live inside the ciphertext
-    // (or not at all); the server ignores them and stores None, like every
-    // other content header.
+    // For E2EE the content lives inside the ciphertext: the server stores a
+    // fixed title and drops the content headers. It keeps the routing
+    // metadata the client chose to send in the clear — tags, author and
+    // reply_to — which on an encrypted agent board are task-structure tags
+    // and opaque tokens (see bridge/pigeon-bridge.mjs).
     let (title, tags, click, image, markdown, language, author, reply_to) = if input.encrypted {
-        (Some("[encrypted]".to_string()), None, None, None, false, None, None, None)
+        (
+            Some("[encrypted]".to_string()),
+            input.tags.as_deref().and_then(normalize_tags),
+            None,
+            None,
+            false,
+            None,
+            input_author.map(|a| a.trim().to_string()),
+            input_reply_to,
+        )
     } else {
         (
             input.title,

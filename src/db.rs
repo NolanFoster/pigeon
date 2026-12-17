@@ -167,6 +167,31 @@ pub async fn last_seq_by_author(db: &D1Database, topic: &str, author: &str) -> R
         .map(Option::flatten)
 }
 
+/// Whether the topic is an encrypted board (migration 0011): it then accepts
+/// only encrypted messages and completion markers.
+pub async fn topic_is_e2ee(db: &D1Database, topic: &str) -> Result<bool> {
+    let v = db
+        .prepare("SELECT e2ee FROM topic_settings WHERE topic = ?1")
+        .bind(&[JsValue::from_str(topic)])?
+        .first::<i64>(Some("e2ee"))
+        .await?;
+    Ok(v == Some(1))
+}
+
+/// Lock the topic to encrypted messages. Idempotent; returns whether this
+/// call did the locking.
+pub async fn set_topic_e2ee(db: &D1Database, topic: &str, now: i64) -> Result<bool> {
+    let was = topic_is_e2ee(db, topic).await?;
+    db.prepare(
+        "INSERT INTO topic_settings (topic, e2ee, created_at) VALUES (?1, 1, ?2)
+         ON CONFLICT(topic) DO UPDATE SET e2ee = 1",
+    )
+    .bind(&[JsValue::from_str(topic), JsValue::from(now as f64)])?
+    .run()
+    .await?;
+    Ok(!was)
+}
+
 /// The highest seq the topic has handed out, or 0 for a topic with no
 /// messages. A `wait` that starts from "now" uses this as its cursor.
 pub async fn latest_seq(db: &D1Database, topic: &str) -> Result<i64> {
