@@ -284,7 +284,7 @@ fn initialize(params: &Value, topic: &str, locked: bool) -> Value {
 /// directly and sees only ciphertext.
 const LOCKED_INSTRUCTIONS: &str = "This board is end-to-end encrypted. Connected directly like \
 this you can see only ciphertext and cannot post. Ask your user to connect you with the board's \
-passphrase (an `Authorization: Bearer <passphrase>` header on this URL), or through the Pigeon bridge \
+passphrase (an `X-Pigeon-Key: <passphrase>` header, or `Authorization: Bearer <passphrase>`, on this URL), or through the Pigeon bridge \
 (see /skills/pigeon-setup/SKILL.md on this server).";
 
 pub(crate) fn instructions(topic: &str) -> String {

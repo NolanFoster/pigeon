@@ -9,7 +9,7 @@
 //! apps), and the two stay interchangeable: a bridge, this endpoint and the web
 //! app can all work one board.
 //!
-//! The key is the board's passphrase, sent as `Authorization: Bearer <passphrase>`
+//! The key is the board's passphrase, sent as `X-Pigeon-Key: <passphrase>` (or `Authorization: Bearer <passphrase>`)
 //! or `X-Pigeon-Key: <passphrase>`. The board's share link,
 //! `<origin>/#topic=…&k=…&s=…&i=…`, works too (or its `k=…&s=…&i=…` part), and
 //! `?key=` is a last resort for clients that cannot set a header (URLs are
@@ -220,7 +220,15 @@ async fn derive(passphrase: &str, salt: &[u8], iter: u32) -> std::result::Result
     Ok(key)
 }
 
+/// Cloudflare's runtime refuses PBKDF2 above this many iterations in WebCrypto
+/// (a production-only limit: local workerd has none). Every Pigeon board uses
+/// 600,000, so above it the derivation runs here, in Rust.
+const WEBCRYPTO_MAX_PBKDF2_ITERATIONS: u32 = 100_000;
+
 async fn pbkdf2(secret: &[u8], salt: &[u8], iter: u32) -> std::result::Result<[u8; 32], String> {
+    if iter > WEBCRYPTO_MAX_PBKDF2_ITERATIONS {
+        return Ok(pbkdf2_sha256(secret, salt, iter));
+    }
     let fail = |what: &str, e: wasm_bindgen::JsValue| {
         console_log!("sealed MCP: {what}: {:?}", e);
         "internal error; try again".to_string()
@@ -264,6 +272,40 @@ async fn pbkdf2(secret: &[u8], salt: &[u8], iter: u32) -> std::result::Result<[u
         .map_err(|e| fail("deriveBits", e))?;
     let bytes = js_sys::Uint8Array::new(&bits).to_vec();
     bytes.try_into().map_err(|_| "internal error; try again".to_string())
+}
+
+/// PBKDF2-HMAC-SHA-256 with a 32-byte output (one block), as WebCrypto's
+/// `deriveBits(…, 256)` computes it. The keyed inner and outer hash states are
+/// built once, so each iteration costs two SHA-256 compressions.
+fn pbkdf2_sha256(secret: &[u8], salt: &[u8], iter: u32) -> [u8; 32] {
+    let mut k = [0u8; 64];
+    if secret.len() > 64 {
+        k[..32].copy_from_slice(&Sha256::digest(secret));
+    } else {
+        k[..secret.len()].copy_from_slice(secret);
+    }
+    let mut inner = Sha256::new();
+    inner.update(k.map(|b| b ^ 0x36));
+    let mut outer = Sha256::new();
+    outer.update(k.map(|b| b ^ 0x5c));
+    let prf = |msg: &[&[u8]]| -> [u8; 32] {
+        let mut i = inner.clone();
+        for part in msg {
+            i.update(part);
+        }
+        let mut o = outer.clone();
+        o.update(i.finalize());
+        o.finalize().into()
+    };
+    let mut u = prf(&[salt, &1u32.to_be_bytes()]);
+    let mut out = u;
+    for _ in 1..iter {
+        u = prf(&[&u]);
+        for (o, x) in out.iter_mut().zip(u) {
+            *o ^= x;
+        }
+    }
+    out
 }
 
 fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
@@ -816,6 +858,25 @@ mod tests {
     use super::*;
 
     const TOPIC: &str = "board-0123456789abcdef";
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    #[test]
+    fn pbkdf2_matches_published_sha256_vectors() {
+        // RFC 6070's inputs with SHA-256 (as published in RFC 7914 §11 style
+        // test suites and reproduced by every WebCrypto implementation).
+        assert_eq!(hex(&pbkdf2_sha256(b"password", b"salt", 1)), "120fb6cffcf8b32c43e7225256c4f837a86548c92ccc35480805987cb70be17b");
+        assert_eq!(hex(&pbkdf2_sha256(b"password", b"salt", 2)), "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43");
+        assert_eq!(hex(&pbkdf2_sha256(b"password", b"salt", 4096)), "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a");
+        // A secret longer than the 64-byte block is hashed first, as HMAC does.
+        let long = [b'p'; 100];
+        assert_eq!(pbkdf2_sha256(&long, b"salt", 3), pbkdf2_sha256(&Sha256::digest(long), b"salt", 3));
+        // A board's real cost, checked against Node's crypto.pbkdf2Sync.
+        let board = pbkdf2_sha256("correct horse battery staple".as_bytes(), b"pigeon-token:agents", 600_000);
+        assert_eq!(hex(&board), "0ab61b64431a8f4dea82f45f49397a3b777a6f3f0072fa6f5745ebc0f3c3d4ff");
+    }
 
     #[test]
     fn keys_parse_from_a_link_a_fragment_or_bare_fields() {

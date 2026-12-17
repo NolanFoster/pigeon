@@ -943,6 +943,23 @@ async function shareActiveTopic() {
 // endpoint plus the board key in a header. An agent connected this way gets
 // the normal tools; the server encrypts for it and keeps neither the key nor
 // the plaintext (see README, "Encrypted boards").
+// Make the server refuse anything but encrypted messages on this topic, for
+// good (the MCP secure_board tool). Resolves to whether it is locked.
+async function lockTopicOnServer(topic) {
+  try {
+    const res = await fetch(`/${encodeURIComponent(topic)}/mcp`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'secure_board', arguments: {} } }),
+    });
+    const reply = await res.json();
+    return res.ok && !reply.error && !(reply.result && reply.result.isError);
+  } catch (err) {
+    console.error('Locking the board failed:', err);
+    return false;
+  }
+}
+
 async function connectAgentToActiveTopic() {
   const topic = state.activeTopic;
   if (!topic || !isE2eeTopic(topic)) return;
@@ -952,12 +969,24 @@ async function connectAgentToActiveTopic() {
     toastError('No passphrase stored for this topic, so there is nothing to connect an agent with.');
     return;
   }
+  // Lock the board on the server first. Until it is locked the server can't
+  // tell an encrypted board from a plain one, so an agent whose key never
+  // arrives (a header its app drops, a typo) would be served as a plain board
+  // and leave readable messages on it. Locked, it is refused instead. The
+  // request runs while the dialog is open, so the copy below still happens
+  // inside the confirm click (Safari allows clipboard writes only there).
+  const locking = lockTopicOnServer(topic);
   const ok = await confirmDialog({
     title: `Connect an agent to “${topic}”?`,
     body: 'This copies an MCP server config that contains the board key. Anyone who has it can read and write every message in the topic, and the agent\'s app will see the decrypted messages. Paste it only into an agent you trust.',
     confirmLabel: 'Copy config',
   });
   if (!ok) return;
+  // If the lock failed there is nothing safe to hand out.
+  if (!(await locking)) {
+    toastError('Couldn\'t lock the board to encrypted messages, so no agent config was copied. Try again.');
+    return;
+  }
 
   // The passphrase alone is the key. A header can only carry visible ASCII,
   // and a passphrase that looks like a link or its fields would be read as
@@ -971,7 +1000,9 @@ async function connectAgentToActiveTopic() {
       pigeon: {
         type: 'http',
         url: `${location.origin}/${encodeURIComponent(topic)}/mcp`,
-        headers: { Authorization: `Bearer ${key}` },
+        // X-Pigeon-Key rather than Authorization: some agent apps handle
+        // Authorization themselves and never send what is entered there.
+        headers: { 'X-Pigeon-Key': key },
       },
     },
   };

@@ -238,23 +238,28 @@ same tools either way:
 
   ```bash
   claude mcp add --transport http team-board https://your-worker.dev/<topic>/mcp \
-    --header "Authorization: Bearer <passphrase>"
+    --header "X-Pigeon-Key: <passphrase>"
   ```
 
-  `X-Pigeon-Key: <passphrase>` works in place of `Authorization`, and
-  `?key=<passphrase>` is there for clients that can't set a header (prefer a
+  `X-Pigeon-Key` is the header to use: some agent apps handle `Authorization`
+  themselves and never send what is entered there. `Authorization: Bearer
+  <passphrase>` is accepted too, and `?key=<passphrase>` is there for clients that can't set a header (prefer a
   header: URLs are logged in more places). The share link
   (`/#topic=…&k=…&s=…&i=…`) is accepted as the value too, for passphrases a
   header can't carry. Its salt and iteration count aren't secret and only
   decide what this endpoint writes: every envelope carries its own, so the
   passphrase alone opens any message. The web app's
   **Connect agent** button, on any encrypted topic, copies this as ready-to-paste
-  config, so no terminal is needed. The Worker encrypts what the agent posts and
+  config, so no terminal is needed. The button also locks the board on the server first, so an agent whose key never
+  arrives is refused instead of being served a plain board. (The first encrypted
+  message or keyed request locks a board the same way.) The Worker encrypts what the agent posts and
   decrypts what it reads (`src/routes/sealed.rs`). It sees the key and the
   plaintext while it handles a request and stores neither. A key it can't use
-  is refused, never served as plaintext. Deriving the key takes about 100 ms of
-  CPU on a cold request, so it needs a Workers plan with more than 10 ms of CPU
-  per request.
+  is refused, never served as plaintext. Deriving the keys takes about half a second
+  of CPU the first time an isolate sees a key (they are then cached), so it
+  needs a Workers plan with more than 10 ms of CPU per request. Cloudflare's
+  WebCrypto refuses PBKDF2 above 100,000 iterations in production, so the
+  Worker runs the 600,000-iteration derivation in Rust.
 - **Local bridge.** [`bridge/pigeon-bridge.mjs`](bridge/pigeon-bridge.mjs) is a
   local MCP server (stdio, Node 18+, no dependencies) that does the same on the
   agent's machine, so the key never reaches Pigeon:
