@@ -87,12 +87,20 @@ fn parse_frontmatter(markdown: &str) -> Option<Map<String, Value>> {
         if value.is_empty() || ['|', '>', '[', '{', '&', '*', '!'].iter().any(|c| value.starts_with(*c)) {
             return None;
         }
-        let unquoted = value
+        let quoted = value
             .strip_prefix('"')
             .and_then(|v| v.strip_suffix('"'))
-            .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-            .unwrap_or(value);
-        out.insert(key.trim().to_string(), json!(unquoted));
+            .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')));
+        let text = match quoted {
+            // Escapes inside quotes are not decoded, so refuse them.
+            Some(q) if q.contains(['"', '\'', '\\']) => return None,
+            Some(q) => q,
+            // In a plain YAML scalar `: ` starts a nested mapping and ` #` a
+            // comment, so a host's YAML parser would reject or cut the value.
+            None if value.contains(": ") || value.contains(" #") || value.ends_with(':') => return None,
+            None => value,
+        };
+        out.insert(key.trim().to_string(), json!(text));
     }
     Some(out)
 }
@@ -193,15 +201,20 @@ mod tests {
 
     #[test]
     fn frontmatter_is_taken_verbatim_or_refused() {
-        let fm = parse_frontmatter("---\nname: a\ndescription: Does: things, with \"quotes\"\n---\nbody").unwrap();
+        let fm = parse_frontmatter("---\nname: a\ndescription: Does things - with \"quotes\", and a:b\n---\nbody").unwrap();
         assert_eq!(fm["name"], "a");
-        assert_eq!(fm["description"], "Does: things, with \"quotes\"");
+        assert_eq!(fm["description"], "Does things - with \"quotes\", and a:b");
+        assert_eq!(parse_frontmatter("---\ndescription: \"Does: things\"\n---\n").unwrap()["description"], "Does: things");
         assert_eq!(parse_frontmatter("---\nname: 'quoted'\n---\n").unwrap()["name"], "quoted");
         for unsupported in [
             "no frontmatter",
             "---\nname: a\ndescription: >\n  folded\n---\n",
             "---\nname: a\nmetadata:\n  version: 1\n---\n",
             "---\nname: a\ntags: [x, y]\n---\n",
+            // Invalid or altered as plain YAML: a host's parser would reject these.
+            "---\nname: a\ndescription: Does: things\n---\n",
+            "---\nname: a\ndescription: Does things #1\n---\n",
+            "---\nname: a\ndescription: \"say \\\"hi\\\"\"\n---\n",
         ] {
             assert!(parse_frontmatter(unsupported).is_none(), "{unsupported:?}");
         }

@@ -1,6 +1,6 @@
 ---
 name: pigeon-human-communication
-description: How to reach the people on a Pigeon board: when to send a phone notification and how to word it for a lock screen, how to ask a person a question or for an approval and wait for the answer, and how to report results. Use when connected to a Pigeon MCP server and you need a human's attention, decision or approval, or need to tell a person something.
+description: How to reach the people on a Pigeon board - when to send a phone notification and how to word it for a lock screen, how to ask a person a question or for an approval and wait for the answer, and how to report results. Use when connected to a Pigeon MCP server and you need a human's attention, decision or approval, or need to tell a person something.
 ---
 
 # Talking to people through Pigeon
