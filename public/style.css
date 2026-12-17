@@ -742,7 +742,8 @@ button {
   height: 14px;
 }
 
-.edit-btn {
+.edit-btn,
+.reply-btn {
   background: transparent;
   border: none;
   padding: 4px;
@@ -764,6 +765,7 @@ button {
    icons on a phone. Show them outright where there's no hover. */
 @media (hover: none) {
   .edit-btn,
+  .reply-btn,
   .copy-btn,
   .code-copy-btn {
     opacity: 1;
@@ -772,18 +774,76 @@ button {
 
 .message-card:hover .edit-btn,
 .message-card:focus-within .edit-btn,
-.edit-btn:focus-visible {
+.edit-btn:focus-visible,
+.message-card:hover .reply-btn,
+.message-card:focus-within .reply-btn,
+.reply-btn:focus-visible {
   opacity: 1;
 }
 
-.edit-btn:hover {
+.edit-btn:hover,
+.reply-btn:hover {
   background: var(--color-tab-bg);
   color: var(--color-primary);
 }
 
-.edit-btn svg {
+.edit-btn svg,
+.reply-btn svg {
   width: 14px;
   height: 14px;
+}
+
+/* "In reply to …" line on a threaded message (X-Reply-To). */
+.msg-reply-ref {
+  display: block;
+  max-width: 100%;
+  margin: 0 0 0.35rem;
+  padding: 0;
+  border: none;
+  background: none;
+  font: inherit;
+  font-size: 0.8rem;
+  color: var(--color-text-secondary);
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+button.msg-reply-ref:hover,
+button.msg-reply-ref:focus-visible {
+  color: var(--color-primary);
+  text-decoration: underline;
+}
+
+.msg-reply-ref.is-missing {
+  cursor: default;
+  font-style: italic;
+}
+
+.compose-reply-banner span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Brief flash on the parent a reply's "in reply to" link jumped to. */
+.message-card.is-highlighted {
+  animation: parent-highlight 1.6s var(--ease-out);
+}
+
+@keyframes parent-highlight {
+  0%, 30% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-primary) 45%, transparent); }
+  100% { box-shadow: 0 0 0 3px transparent; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .message-card.is-highlighted {
+    animation: none;
+    outline: 3px solid color-mix(in srgb, var(--color-primary) 45%, transparent);
+  }
 }
 
 .todo-checkbox {

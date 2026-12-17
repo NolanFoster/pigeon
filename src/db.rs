@@ -148,6 +148,16 @@ pub async fn get_messages_by_seq(
     Ok((messages, has_more))
 }
 
+/// The seq of `author`'s most recent message on the topic, if they have
+/// posted. A returning agent reads everything after it: what it missed.
+pub async fn last_seq_by_author(db: &D1Database, topic: &str, author: &str) -> Result<Option<i64>> {
+    db.prepare("SELECT MAX(seq) AS s FROM messages WHERE topic = ?1 AND author = ?2")
+        .bind(&[JsValue::from_str(topic), JsValue::from_str(author)])?
+        .first::<Option<i64>>(Some("s"))
+        .await
+        .map(Option::flatten)
+}
+
 /// The highest seq the topic has handed out, or 0 for a topic with no
 /// messages. A `wait` that starts from "now" uses this as its cursor.
 pub async fn latest_seq(db: &D1Database, topic: &str) -> Result<i64> {
@@ -389,6 +399,7 @@ pub async fn list_tasks(
     after: i64,
     limit: u32,
     tag: Option<&str>,
+    claimed_by: Option<&str>,
 ) -> Result<(Vec<Task>, bool)> {
     let status_filter = match status {
         TaskStatus::Open => "AND done = 0 AND claimed_by IS NULL",
@@ -417,6 +428,7 @@ pub async fn list_tasks(
                     ON c.topic = m.topic AND c.task_id = m.id AND c.expires_at > ?2
              WHERE m.topic = ?1 AND m.seq > ?3 AND {mt} AND NOT {md}
                AND (?5 IS NULL OR instr(',' || COALESCE(m.tags, '') || ',', ',' || ?5 || ',') > 0)
+               AND (?6 IS NULL OR c.claimed_by = ?6)
          )
          SELECT * FROM tasks WHERE 1 = 1 {status_filter}
          ORDER BY seq ASC LIMIT ?4",
@@ -434,6 +446,7 @@ pub async fn list_tasks(
             JsValue::from(after as f64),
             JsValue::from((limit + 1) as f64),
             tag.map_or(JsValue::NULL, JsValue::from_str),
+            claimed_by.map_or(JsValue::NULL, JsValue::from_str),
         ])?
         .all()
         .await?;

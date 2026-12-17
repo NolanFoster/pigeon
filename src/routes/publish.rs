@@ -234,9 +234,16 @@ pub async fn publish(
 
     // The edit deleted the old row: tell open clients, in the same event
     // shape as DELETE /:topic/messages/:id. New copy first, then the delete —
-    // the order the web UI's republish handling expects.
+    // the order the web UI's republish handling expects. `replaced_by` lets a
+    // client re-point what the server just re-keyed (replies, done markers)
+    // without re-reading history.
     if let Some(old) = replaced {
-        let event = serde_json::json!({ "deleted": true, "id": old.id, "topic": topic });
+        let event = serde_json::json!({
+            "deleted": true,
+            "id": old.id,
+            "topic": topic,
+            "replaced_by": msg.id,
+        });
         if let Err(e) = broadcast(env, &topic, &event.to_string()).await {
             console_log!("DO replace broadcast failed: {:?}", e);
         }

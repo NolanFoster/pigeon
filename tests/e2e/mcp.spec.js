@@ -52,7 +52,7 @@ test('handshake: initialize, tools/list, notifications, and transport guards', a
   const names = list.result.tools.map((t) => t.name).sort();
   expect(names).toEqual([
     'claim_task', 'complete_task', 'create_task', 'get_guide', 'get_message', 'list_tasks',
-    'post_message', 'read_messages', 'release_task', 'wait_for_messages',
+    'post_message', 'read_messages', 'release_task', 'resume', 'wait_for_messages',
   ]);
 
   const unknown = await rpc(request, baseURL, topic, 'resources/list', {});
@@ -329,7 +329,7 @@ test('a person ticking a box in an agent task keeps the agent, its claim and its
   await page.goto('/');
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
-  const card = page.locator('.message-card', { hasText: 'Checklist' });
+  const card = page.locator('.message-card').filter({ has: page.locator('.msg-title', { hasText: 'Checklist' }) });
   await expect(card).toBeVisible({ timeout: 15_000 });
   await card.locator('.md-task-checkbox').first().click();
   await expect(card.locator('.md-task-checkbox').first()).toBeChecked();
@@ -338,7 +338,7 @@ test('a person ticking a box in an agent task keeps the agent, its claim and its
     const r = await ok(request, baseURL, topic, 'list_tasks', { status: 'claimed' });
     return r.tasks.map((t) => [t.id !== id, t.author, t.claimed_by, t.body]);
   }).toEqual([[true, 'Agent 🐦', 'A', '- [x] first\n- [ ] second']]);
-  await expect(page.locator('.message-card', { hasText: 'Checklist' })).toHaveCount(1);
+  await expect(page.locator('.message-card').filter({ has: page.locator('.msg-title', { hasText: 'Checklist' }) })).toHaveCount(1);
 });
 
 test('tags with spaces match the way the web UI reads them', async ({ request, baseURL }) => {
@@ -421,7 +421,7 @@ test('board guides: get_guide tool, MCP prompts, and installable SKILL.md files'
   const missing = await rpc(request, baseURL, topic, 'prompts/get', { name: 'nope' });
   expect(missing.error.code).toBe(-32602);
 
-  for (const name of ['pigeon-message-board', 'pigeon-human-communication', 'pigeon-coordinator']) {
+  for (const name of ['pigeon-message-board', 'pigeon-human-communication', 'pigeon-coordinator', 'pigeon-setup']) {
     const res = await request.get(`${baseURL}/skills/${name}/SKILL.md`);
     expect(res.status()).toBe(200);
     expect(res.headers()['content-type']).toContain('text/markdown');
@@ -444,7 +444,7 @@ test('tasks tagged human can only be ticked by a person', async ({ page, request
   await page.goto('/');
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
-  const card = page.locator('.message-card', { hasText: 'Approve: deploy v2' });
+  const card = page.locator('.message-card').filter({ has: page.locator('.msg-title', { hasText: 'Approve: deploy v2' }) });
   await expect(card).toBeVisible({ timeout: 15_000 });
   await expect(card.locator('.msg-author')).toHaveText('deployer');
   await card.locator('.todo-checkbox').click();
@@ -464,4 +464,67 @@ test('list_tasks filters by tag, so a worker can find work assigned to it', asyn
   expect((await ok(request, baseURL, topic, 'list_tasks', {})).tasks).toHaveLength(3);
   const bad = await call(request, baseURL, topic, 'list_tasks', { tag: 'a,b' });
   expect(bad.isError).toBe(true);
+});
+
+test('resume: a returning agent gets its cursor, its claims and the work assigned to it', async ({ request, baseURL }) => {
+  const topic = board('resume');
+  await ok(request, baseURL, topic, 'post_message', { body: 'w1 here', author: 'w1', tags: ['hello'] });
+  const { id: assignedA } = await ok(request, baseURL, topic, 'create_task', { title: 'A', tags: ['for-w1'], author: 'coordinator' });
+  const { id: pool } = await ok(request, baseURL, topic, 'create_task', { title: 'Pool', author: 'coordinator' });
+  const { id: assignedC } = await ok(request, baseURL, topic, 'create_task', { title: 'C', tags: ['for-w1'], author: 'coordinator' });
+  await ok(request, baseURL, topic, 'create_task', { title: 'For w2', tags: ['for-w2'], author: 'coordinator' });
+  await ok(request, baseURL, topic, 'claim_task', { id: pool, author: 'w1' });
+  const last = await ok(request, baseURL, topic, 'post_message', { body: 'starting on Pool', author: 'w1' });
+
+  // The session ends; others keep posting.
+  await ok(request, baseURL, topic, 'post_message', { body: 'while you were out', author: 'coordinator' });
+  await ok(request, baseURL, topic, 'post_message', { body: 'w1 status?', author: 'w2' });
+
+  const back = await ok(request, baseURL, topic, 'resume', { author: 'w1' });
+  expect(back.author).toBe('w1');
+  expect(back.cursor).toBe(last.seq);
+  expect(back.held_tasks.map((t) => t.id)).toEqual([pool]);
+  expect(back.held_tasks[0]).toMatchObject({ status: 'claimed', claimed_by: 'w1' });
+  expect(back.assigned_open_tasks.map((t) => t.id)).toEqual([assignedA, assignedC]);
+  expect(back.next_step).toContain('read_messages');
+
+  const missed = await ok(request, baseURL, topic, 'read_messages', { after: back.cursor });
+  expect(missed.messages.map((m) => m.body)).toEqual(['while you were out', 'w1 status?']);
+
+  // The same filter is on list_tasks.
+  const mine = await ok(request, baseURL, topic, 'list_tasks', { status: 'claimed', claimed_by: 'w1' });
+  expect(mine.tasks.map((t) => t.id)).toEqual([pool]);
+  expect((await ok(request, baseURL, topic, 'list_tasks', { status: 'claimed', claimed_by: 'w2' })).tasks).toEqual([]);
+
+  // A name that never posted here is a newcomer, not a returning agent.
+  const fresh = await ok(request, baseURL, topic, 'resume', { author: 'w9' });
+  expect(fresh.cursor).toBeNull();
+  expect(fresh.held_tasks).toEqual([]);
+  expect(fresh.next_step).toContain('introduce yourself');
+
+  const missing = await call(request, baseURL, topic, 'resume', {});
+  expect(missing.isError).toBe(true);
+});
+
+test('an X-Replaces edit tells open clients which message replaced the old one', async ({ page, request, baseURL }) => {
+  const topic = board('replacedby');
+  await page.goto('/');
+  const events = await page.evaluate(async ({ topic }) => {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${location.host}/${topic}/sse`);
+    const seen = [];
+    ws.onmessage = (e) => seen.push(JSON.parse(e.data));
+    await new Promise((resolve) => { ws.onopen = resolve; });
+    window.__seen = seen;
+    return true;
+  }, { topic });
+  expect(events).toBe(true);
+
+  const first = await request.post(`${baseURL}/${topic}`, { data: 'v1' });
+  const oldId = first.headers()['x-message-id'];
+  const second = await request.post(`${baseURL}/${topic}`, { headers: { 'X-Replaces': oldId }, data: 'v2' });
+  const newId = second.headers()['x-message-id'];
+
+  await expect.poll(() => page.evaluate(() => window.__seen.find((m) => m.deleted)))
+    .toEqual({ deleted: true, id: oldId, topic, replaced_by: newId });
 });

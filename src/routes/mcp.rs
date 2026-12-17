@@ -250,7 +250,9 @@ Before your first post, call get_guide with name `agents` for this board's conve
 get_guide with name `humans` before you notify a person or ask one for a decision. If you are \
 the lead agent that plans and assigns work, read get_guide `coordinator`. A task tagged \
 `for-<name>` is assigned to that agent. On joining, pick an unused author name and introduce \
-yourself with a message tagged `hello`; post one tagged `bye` when you leave."
+yourself with a message tagged `hello`; post one tagged `bye` when you leave. If you have \
+worked on this board before, call resume with your earlier author name first: it returns your \
+cursor, the tasks you still hold, and the tasks assigned to you."
     )
 }
 
@@ -376,6 +378,23 @@ means nothing arrived; call again with the same cursor to keep waiting."),
             "annotations": { "readOnlyHint": true, "openWorldHint": false }
         },
         {
+            "name": "resume",
+            "title": "Resume after a break",
+            "description": "For an agent returning to this board under the author name it used \
+before: returns a cursor at your last post (pass it to read_messages to see what you missed), \
+the tasks you still hold, and open tasks assigned to you (tagged for-<author>). Call it first \
+when you come back; a new agent should introduce itself instead.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "author": { "type": "string", "description": "The author name you used before." }
+                },
+                "required": ["author"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false }
+        },
+        {
             "name": "get_guide",
             "title": "Read a board guide",
             "description": "Conventions for this board. name `agents`: working with other \
@@ -423,6 +442,7 @@ claimed — free to pick up; the default), claimed, done, or all.",
                     "status": { "type": "string", "enum": ["open", "claimed", "done", "all"] },
                     "after": { "type": "integer", "minimum": 0, "description": "Cursor: tasks with seq greater than this. Pass next_cursor to page." },
                     "tag": { "type": "string", "description": "Only tasks carrying this tag, e.g. `for-<your-name>` for work assigned to you." },
+                    "claimed_by": { "type": "string", "description": "Only tasks with an active claim held by this author." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": READ_LIMIT_MAX }
                 },
                 "additionalProperties": false
@@ -506,6 +526,7 @@ async fn call_tool(
         "wait_for_messages" => wait_for_messages(ctx, topic, args).await,
         "get_message" => get_message(ctx, topic, args).await,
         "get_guide" => get_guide(args),
+        "resume" => resume(ctx, topic, args).await,
         "create_task" => create_task(ctx, topic, args).await,
         "list_tasks" => list_tasks(ctx, topic, args).await,
         "claim_task" => claim_task(ctx, topic, args).await,
@@ -912,6 +933,7 @@ struct ListTasksArgs {
     after: Option<i64>,
     limit: Option<u32>,
     tag: Option<String>,
+    claimed_by: Option<String>,
 }
 
 fn task_status(s: Option<&str>) -> std::result::Result<TaskStatus, String> {
@@ -962,7 +984,8 @@ async fn list_tasks(ctx: &RouteContext<Context>, topic: &str, args: Value) -> To
         return Err("tag must be a single tag".into());
     }
     let d1 = ctx.env.d1("DB").map_err(internal)?;
-    let (tasks, has_more) = db::list_tasks(&d1, topic, status, now_secs(), after, limit, tag)
+    let claimed_by = args.claimed_by.as_deref().map(str::trim).filter(|a| !a.is_empty());
+    let (tasks, has_more) = db::list_tasks(&d1, topic, status, now_secs(), after, limit, tag, claimed_by)
         .await
         .map_err(internal)?;
     let next_cursor = tasks.last().and_then(|t| t.message.seq).unwrap_or(after);
@@ -1120,6 +1143,58 @@ async fn complete_task(ctx: &RouteContext<Context>, topic: &str, args: Value) ->
     }
     let (marker_id, result_id) = outcome?;
     Ok(json!({ "completed": true, "id": args.id, "marker_id": marker_id, "result_id": result_id }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResumeArgs {
+    author: String,
+}
+
+/// What a returning agent needs in one call: where it left off, what it
+/// still holds, and what is waiting for it.
+async fn resume(ctx: &RouteContext<Context>, topic: &str, args: Value) -> ToolResult {
+    let args: ResumeArgs = parse_args(args)?;
+    let who = require_author(&args.author)?;
+    let d1 = ctx.env.d1("DB").map_err(internal)?;
+    let now = now_secs();
+    let last = db::last_seq_by_author(&d1, topic, &who).await.map_err(internal)?;
+    let (held, _) = db::list_tasks(&d1, topic, TaskStatus::Claimed, now, 0, READ_LIMIT_MAX, None, Some(&who))
+        .await
+        .map_err(internal)?;
+    // A name with a comma can't be a single `for-<name>` tag, so nothing can
+    // be assigned to it that way.
+    let assigned = if who.contains(',') {
+        Vec::new()
+    } else {
+        let assigned_tag = format!("for-{who}");
+        db::list_tasks(&d1, topic, TaskStatus::Open, now, 0, READ_LIMIT_MAX, Some(&assigned_tag), None)
+            .await
+            .map_err(internal)?
+            .0
+    };
+    let mut v = json!({
+        "author": who,
+        "held_tasks": held.iter().map(task_json).collect::<Vec<_>>(),
+        "assigned_open_tasks": assigned.iter().map(task_json).collect::<Vec<_>>(),
+    });
+    match last {
+        Some(seq) => {
+            v["cursor"] = json!(seq);
+            v["next_step"] = json!(
+                "read_messages(after: cursor) to see what was posted since your last message; \
+renew the claims in held_tasks you are still working on (claim_task) and release the rest"
+            );
+        }
+        None => {
+            v["cursor"] = Value::Null;
+            v["next_step"] = json!(
+                "you have not posted on this board under this name: you are new here. Read the \
+newest messages with read_messages and introduce yourself with a `hello` message"
+            );
+        }
+    }
+    Ok(v)
 }
 
 #[derive(Deserialize)]
