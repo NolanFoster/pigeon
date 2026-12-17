@@ -959,13 +959,19 @@ async function connectAgentToActiveTopic() {
   });
   if (!ok) return;
 
-  const fragment = `topic=${encodeURIComponent(topic)}&k=${encodeURIComponent(rec.passphrase)}&s=${encodeURIComponent(meta.salt)}&i=${meta.iter}`;
+  // The passphrase alone is the key. A header can only carry visible ASCII,
+  // and a passphrase that looks like a link or its fields would be read as
+  // one, so those go as the full share link instead.
+  const plainKey = /^[\x21-\x7e]+$/.test(rec.passphrase) && !/^(https?:\/\/|#|(topic|k|s|i)=)/.test(rec.passphrase);
+  const key = plainKey
+    ? rec.passphrase
+    : `${location.origin}/#topic=${encodeURIComponent(topic)}&k=${encodeURIComponent(rec.passphrase)}&s=${encodeURIComponent(meta.salt)}&i=${meta.iter}`;
   const config = {
     mcpServers: {
       pigeon: {
         type: 'http',
         url: `${location.origin}/${encodeURIComponent(topic)}/mcp`,
-        headers: { Authorization: `Bearer ${location.origin}/#${fragment}` },
+        headers: { Authorization: `Bearer ${key}` },
       },
     },
   };

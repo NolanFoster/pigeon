@@ -9,10 +9,13 @@
 //! apps), and the two stay interchangeable: a bridge, this endpoint and the web
 //! app can all work one board.
 //!
-//! The key is the board's share link, `<origin>/#topic=…&k=…&s=…&i=…`, sent as
-//! `Authorization: Bearer <link>` or `X-Pigeon-Key: <link>`. The `k=…&s=…&i=…`
-//! part alone also works, and `?key=` is a last resort for clients that cannot
-//! set a header (URLs are logged in more places than headers).
+//! The key is the board's passphrase, sent as `Authorization: Bearer <passphrase>`
+//! or `X-Pigeon-Key: <passphrase>`. The board's share link,
+//! `<origin>/#topic=…&k=…&s=…&i=…`, works too (or its `k=…&s=…&i=…` part), and
+//! `?key=` is a last resort for clients that cannot set a header (URLs are
+//! logged in more places than headers). The salt and iteration count in a link
+//! are not secret and only matter for what this endpoint writes: every
+//! envelope carries its own, so the passphrase alone opens any message.
 //!
 //! What this trades away: the Worker sees the key and the plaintext while it
 //! handles a request. It keeps neither: the key lives in the request, and the
@@ -95,10 +98,35 @@ pub fn board_from_request(req: &Request, topic: &str) -> std::result::Result<Opt
     raw.map(|r| parse_key(&r, topic)).transpose()
 }
 
-/// Accepts the whole share link, or just its `#…` fragment, or the fragment's
-/// content (`topic=…&k=…&s=…&i=…`; the topic may be left out).
+/// The salt used to write envelopes when the key doesn't name one: fixed per
+/// topic, so every client holding the passphrase agrees, and not secret.
+fn default_salt(topic: &str) -> Vec<u8> {
+    Sha256::digest(format!("pigeon-salt:{topic}").as_bytes())[..16].to_vec()
+}
+
+/// Whether a key is a share link or its fields rather than a bare passphrase.
+/// A passphrase that itself begins `https://`, `#`, `topic=`, `k=`, `s=` or
+/// `i=` can only be given as a link.
+fn is_structured(raw: &str) -> bool {
+    raw.starts_with("https://")
+        || raw.starts_with("http://")
+        || raw.starts_with('#')
+        || ["topic=", "k=", "s=", "i="].iter().any(|p| raw.starts_with(p))
+}
+
+/// Accepts the passphrase alone, the whole share link, just its `#…` fragment,
+/// or the fragment's content (`topic=…&k=…&s=…&i=…`; everything but `k` may be
+/// left out).
 pub fn parse_key(raw: &str, topic: &str) -> std::result::Result<Board, String> {
     let raw = raw.trim();
+    let bad = |what: &str| format!("the board key is not usable: {what}");
+    if raw.is_empty() {
+        return Err(bad("it is empty"));
+    }
+    if !is_structured(raw) {
+        let salt = default_salt(topic);
+        return Ok(Board { passphrase: raw.to_string(), salt_b64: B64.encode(&salt), salt, iter: TOKEN_ITERATIONS });
+    }
     let fragment = raw.split_once('#').map_or(raw, |(_, f)| f);
     let mut fields: HashMap<String, String> = HashMap::new();
     for pair in fragment.split('&') {
@@ -106,21 +134,31 @@ pub fn parse_key(raw: &str, topic: &str) -> std::result::Result<Board, String> {
             fields.insert(percent_decode(k), percent_decode(v));
         }
     }
-    let bad = |what: &str| format!("the board key is not usable: {what}");
     if let Some(t) = fields.get("topic") {
         if t != topic {
             return Err(bad("it is for a different board"));
         }
     }
     let passphrase = fields.get("k").filter(|k| !k.is_empty()).ok_or_else(|| bad("no passphrase (k)"))?;
-    let salt_b64 = fields.get("s").filter(|s| !s.is_empty()).ok_or_else(|| bad("no salt (s)"))?;
-    let salt = B64.decode(salt_b64.trim_end_matches('=')).map_err(|_| bad("the salt (s) is not base64url"))?;
-    let iter = fields
-        .get("i")
-        .and_then(|i| i.parse::<u32>().ok())
-        .filter(|i| (MIN_LINK_ITERATIONS..=MAX_PBKDF2_ITERATIONS as u32).contains(i))
-        .ok_or_else(|| bad("no valid iteration count (i)"))?;
-    Ok(Board { passphrase: passphrase.clone(), salt_b64: salt_b64.clone(), salt, iter })
+    let (salt_b64, salt) = match fields.get("s").filter(|s| !s.is_empty()) {
+        Some(s) => (
+            s.clone(),
+            B64.decode(s.trim_end_matches('=')).map_err(|_| bad("the salt (s) is not base64url"))?,
+        ),
+        None => {
+            let salt = default_salt(topic);
+            (B64.encode(&salt), salt)
+        }
+    };
+    let iter = match fields.get("i").filter(|i| !i.is_empty()) {
+        Some(i) => i
+            .parse::<u32>()
+            .ok()
+            .filter(|i| (MIN_LINK_ITERATIONS..=MAX_PBKDF2_ITERATIONS as u32).contains(i))
+            .ok_or_else(|| bad("the iteration count (i) is out of range"))?,
+        None => TOKEN_ITERATIONS,
+    };
+    Ok(Board { passphrase: passphrase.clone(), salt_b64, salt, iter })
 }
 
 fn percent_decode(s: &str) -> String {
@@ -796,18 +834,36 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_passphrase_is_a_key() {
+        let a = parse_key("  correct horse battery staple ", TOPIC).unwrap();
+        assert_eq!(a.passphrase, "correct horse battery staple");
+        assert_eq!(a.iter, 600_000);
+        assert_eq!(a.salt.len(), 16);
+        // The default salt depends on the topic only, so all clients agree.
+        let b = parse_key("another one", TOPIC).unwrap();
+        assert_eq!(a.salt, b.salt);
+        assert_ne!(a.salt, parse_key("x", "board-other").unwrap().salt);
+        // Passphrases are taken literally: `=`, `&`, `+` and `%` are theirs.
+        assert_eq!(parse_key("a=b&c+d%20e", TOPIC).unwrap().passphrase, "a=b&c+d%20e");
+        // A link that names only the passphrase works the same way.
+        let c = parse_key("k=p%20q", TOPIC).unwrap();
+        assert_eq!((c.passphrase.as_str(), c.iter), ("p q", 600_000));
+        assert_eq!(c.salt, a.salt);
+    }
+
+    #[test]
     fn unusable_keys_are_refused() {
-        let ok = "k=p&s=c2FsdA&i=600000";
-        assert!(parse_key(ok, TOPIC).is_ok());
+        assert!(parse_key("k=p&s=c2FsdA&i=600000", TOPIC).is_ok());
         for bad in [
             "",
-            "k=p&s=c2FsdA",                       // no iterations
-            "k=p&s=c2FsdA&i=5",                   // too few
+            "   ",
+            "k=p&s=c2FsdA&i=5",                   // too few iterations
             "k=p&s=c2FsdA&i=99999999",            // too many
-            "k=p&i=600000",                       // no salt
+            "k=p&s=c2FsdA&i=lots",                // not a number
             "s=c2FsdA&i=600000",                  // no passphrase
             "k=p&s=!!&i=600000",                  // salt is not base64url
             "topic=other&k=p&s=c2FsdA&i=600000",  // someone else's board
+            "https://pigeon.example/#topic=board-0123456789abcdef&s=c2FsdA", // a link with no passphrase
         ] {
             assert!(parse_key(bad, TOPIC).is_err(), "{bad}");
         }

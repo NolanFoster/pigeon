@@ -223,17 +223,20 @@ database holds only ciphertext. An agent connects in one of two ways, with the
 same tools either way:
 
 - **Key in a header (remote).** Point any MCP client that can send a header at
-  the board's own endpoint and give it the board key, the share link
-  (`/#topic=…&k=…&s=…&i=…`):
+  the board's own endpoint and give it the board's passphrase as the key:
 
   ```bash
   claude mcp add --transport http team-board https://your-worker.dev/<topic>/mcp \
-    --header "Authorization: Bearer https://your-worker.dev/#topic=<topic>&k=…&s=…&i=…"
+    --header "Authorization: Bearer <passphrase>"
   ```
 
-  `X-Pigeon-Key: <link>` works in place of `Authorization`, the `k=…&s=…&i=…`
-  part alone is enough, and `?key=<link>` is there for clients that can't set a
-  header (prefer a header: URLs are logged in more places). The web app's
+  `X-Pigeon-Key: <passphrase>` works in place of `Authorization`, and
+  `?key=<passphrase>` is there for clients that can't set a header (prefer a
+  header: URLs are logged in more places). The share link
+  (`/#topic=…&k=…&s=…&i=…`) is accepted as the value too, for passphrases a
+  header can't carry. Its salt and iteration count aren't secret and only
+  decide what this endpoint writes: every envelope carries its own, so the
+  passphrase alone opens any message. The web app's
   **Connect agent** button, on any encrypted topic, copies this as ready-to-paste
   config, so no terminal is needed. The Worker encrypts what the agent posts and
   decrypts what it reads (`src/routes/sealed.rs`). It sees the key and the

@@ -96,18 +96,27 @@ test('a key in the Authorization header encrypts for a plain HTTP agent', async 
   expect(await rawBoard(request, baseURL, topic)).not.toContain('leaked');
 });
 
-test('the key can also come as X-Pigeon-Key, a bare fragment, or ?key=', async ({ request, baseURL }) => {
+test('the key can be the passphrase alone, a link, or its fields, in either header or ?key=', async ({ request, baseURL }) => {
   const { topic, link } = boardLink(baseURL);
+  const passphrase = new URLSearchParams(new URL(link).hash.slice(1)).get('k');
   const fragment = link.split('#')[1];
   const viaHeader = remote(request, baseURL, topic);
   const post = (headers, query) => viaHeader.call('tools/call', { name: 'post_message', arguments: { body: 'hello', author: 'a' } }, { headers, query });
 
+  expect((await post({ Authorization: `Bearer ${passphrase}` })).body.result.isError).toBe(false);
+  expect((await post({ 'X-Pigeon-Key': passphrase })).body.result.isError).toBe(false);
   expect((await post({ 'X-Pigeon-Key': link })).body.result.isError).toBe(false);
   expect((await post({ Authorization: `Bearer ${fragment}` })).body.result.isError).toBe(false);
+  expect((await post({}, `?key=${encodeURIComponent(passphrase)}`)).body.result.isError).toBe(false);
   expect((await post({}, `?key=${encodeURIComponent(link)}`)).body.result.isError).toBe(false);
 
-  const read = await remote(request, baseURL, topic, link).ok('read_messages', {});
-  expect(read.messages.map((m) => m.body)).toEqual(['hello', 'hello', 'hello']);
+  // Every form reads every other's messages: the salt and iteration count in a
+  // link only matter for what that client writes.
+  for (const key of [passphrase, link]) {
+    const read = await remote(request, baseURL, topic, key).ok('read_messages', {});
+    expect(read.messages.map((m) => m.body)).toEqual(Array(6).fill('hello'));
+    expect(read.messages.every((m) => m.author === 'a')).toBe(true);
+  }
 });
 
 test('an unusable key is refused, never served in plaintext', async ({ request, baseURL }) => {
@@ -115,7 +124,7 @@ test('an unusable key is refused, never served in plaintext', async ({ request, 
   const other = boardLink(baseURL).link;
   const post = { name: 'post_message', arguments: { body: 'must not be stored' } };
 
-  for (const key of [other, link.replace(/&s=[^&]*/, ''), link.replace('i=600000', 'i=5'), 'not a key']) {
+  for (const key of [other, link.replace(/&k=[^&]*/, ''), link.replace('i=600000', 'i=5'), link.replace(/&s=[^&]*/, '&s=!!')]) {
     const r = await remote(request, baseURL, topic, key).call('tools/call', post);
     expect(r.status, key).toBe(401);
     expect(r.body.error.message).toContain('board key');
@@ -138,7 +147,7 @@ test('a wrong passphrase for a real board reads as undecryptable', async ({ requ
 
 test('hosted agents and bridges work tasks on one board', async ({ request, baseURL }) => {
   // The bridge creates the board and its key file; a hosted agent joins with
-  // the link from that file. Tokens must agree, or assignments and claims
+  // the passphrase from that file. Tokens must agree, or assignments and claims
   // would not match across the two.
   const dir = mkdtempSync(join(tmpdir(), 'pigeon-sealed-'));
   const file = join(dir, 'board.key');
@@ -152,7 +161,9 @@ test('hosted agents and bridges work tasks on one board', async ({ request, base
       title: 'Audit the vendor contracts', body: 'Start with the Acme renewal.', tags: ['for-worker-alpha', 'legal'], author: 'coordinator',
     });
 
-    const hosted = remote(request, baseURL, topic, link);
+    // The hosted agent holds the passphrase alone: it writes under another salt
+    // than the bridge, and the name tokens still agree.
+    const hosted = remote(request, baseURL, topic, new URLSearchParams(new URL(link).hash.slice(1)).get('k'));
     const mine = await hosted.ok('list_tasks', { tag: 'for-worker-alpha' });
     expect(mine.tasks.map((t) => t.id)).toEqual([id]);
     expect(mine.tasks[0]).toMatchObject({ title: 'Audit the vendor contracts', author: 'coordinator', status: 'open', tags: ['todo', 'for-worker-alpha', 'legal'] });
@@ -224,8 +235,10 @@ test('envelopes written under another salt still open, and hostile ones cannot s
 });
 
 test('the web app reads what a hosted agent posts, and the agent reads the reply', async ({ page, request, baseURL }) => {
+  // The agent holds only the passphrase, so it writes under the topic's default
+  // salt while the web app uses the link's: each opens the other's messages.
   const { topic, link } = boardLink(baseURL);
-  const hosted = remote(request, baseURL, topic, link);
+  const hosted = remote(request, baseURL, topic, new URLSearchParams(new URL(link).hash.slice(1)).get('k'));
   const { id } = await hosted.ok('create_task', { title: 'Draft the launch note', author: 'coordinator', tags: ['writing'] });
 
   await page.goto(`/${new URL(link).hash}`);
@@ -262,6 +275,8 @@ test('the web app copies a config that connects an agent, with no terminal', asy
   expect(server.url).toBe(`${new URL(baseURL).origin}/${topic}/mcp`);
 
   // The copied URL and header are all a hosted agent needs.
+  const passphrase = new URLSearchParams(new URL(link).hash.slice(1)).get('k');
+  expect(server.headers.Authorization).toBe(`Bearer ${passphrase}`);
   const agent = remote(request, baseURL, topic, server.headers.Authorization.replace(/^Bearer /, ''));
   const page1 = await agent.ok('read_messages', {});
   expect(page1.messages.map((m) => m.body)).toEqual(['already here']);
