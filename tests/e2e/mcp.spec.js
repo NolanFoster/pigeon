@@ -243,3 +243,112 @@ test('tasks: release hands over, and a box ticked in the UI counts as done', asy
   expect(notTask.isError).toBe(true);
   expect(notTask.content[0].text).toContain('not a task');
 });
+
+// --- Regressions from review ------------------------------------------------
+
+test('a claim racing a completion never leaves both sides believing they won', async ({ request, baseURL }) => {
+  const topic = board('race');
+  for (let i = 0; i < 6; i++) {
+    const { id } = await ok(request, baseURL, topic, 'create_task', { title: `t${i}` });
+    const [claim, complete] = await Promise.all([
+      call(request, baseURL, topic, 'claim_task', { id, author: 'A' }),
+      call(request, baseURL, topic, 'complete_task', { id, author: 'B' }),
+    ]);
+    expect(claim.isError && complete.isError, `round ${i}: someone must win`).toBe(false);
+    expect(!claim.isError && !complete.isError, `round ${i}: claim and completion both succeeded`).toBe(false);
+  }
+});
+
+test('editing a task in the web UI keeps its claim, author and thread', async ({ request, baseURL }) => {
+  const topic = board('edit');
+  const { id } = await ok(request, baseURL, topic, 'create_task', { title: 'Ship it', author: 'planner' });
+  await ok(request, baseURL, topic, 'claim_task', { id, author: 'A' });
+  const reply = await ok(request, baseURL, topic, 'post_message', { body: 'on it', reply_to: id });
+
+  // Compose-box edit: DELETE the old id first, then publish the copy.
+  await request.delete(`${baseURL}/${topic}/messages/${id}`);
+  const res = await request.post(`${baseURL}/${topic}`, {
+    headers: { 'X-Tags': 'todo', 'X-Title': 'Ship it v2', 'X-Author': 'planner', 'X-Replaces': id },
+    data: 'Ship it v2',
+  });
+  expect(res.ok()).toBeTruthy();
+  const newId = res.headers()['x-message-id'];
+
+  const claimed = await ok(request, baseURL, topic, 'list_tasks', { status: 'claimed' });
+  expect(claimed.tasks.map((t) => [t.id, t.claimed_by, t.author])).toEqual([[newId, 'A', 'planner']]);
+  expect((await ok(request, baseURL, topic, 'list_tasks', {})).tasks).toEqual([]);
+  const moved = await ok(request, baseURL, topic, 'get_message', { id: reply.id });
+  expect(moved.reply_to).toBe(newId);
+  await ok(request, baseURL, topic, 'complete_task', { id: newId, author: 'A' });
+
+  // Markdown-checkbox edit: publish the copy first, then DELETE. Editing a
+  // reply whose parent is gone drops the link rather than failing the edit.
+  const { id: t2 } = await ok(request, baseURL, topic, 'create_task', { title: 'Two' });
+  await ok(request, baseURL, topic, 'claim_task', { id: t2, author: 'B' });
+  const res2 = await request.post(`${baseURL}/${topic}`, {
+    headers: { 'X-Tags': 'todo', 'X-Replaces': t2, 'X-Reply-To': id },
+    data: '- [x] Two',
+  });
+  expect(res2.ok()).toBeTruthy();
+  await request.delete(`${baseURL}/${topic}/messages/${t2}`);
+  const t2New = res2.headers()['x-message-id'];
+  const all = await ok(request, baseURL, topic, 'list_tasks', { status: 'claimed' });
+  expect(all.tasks.map((t) => [t.id, t.claimed_by])).toEqual([[t2New, 'B']]);
+});
+
+test('tags with spaces match the way the web UI reads them', async ({ request, baseURL }) => {
+  const topic = board('tags');
+  await ok(request, baseURL, topic, 'post_message', { body: 'x', tags: ['needs review', 'y'] });
+  const hit = await ok(request, baseURL, topic, 'read_messages', { tag: 'needs review' });
+  expect(hit.messages).toHaveLength(1);
+  expect(hit.messages[0].tags).toEqual(['needs review', 'y']);
+
+  // "to do" is not "todo": neither list_tasks nor claim_task treats it as a task.
+  await request.post(`${baseURL}/${topic}`, { headers: { 'X-Tags': 'to do' }, data: 'nope' });
+  // " todo , urgent " is one, stored normalized.
+  const r = await request.post(`${baseURL}/${topic}`, { headers: { 'X-Tags': ' todo , urgent ' }, data: 'yes' });
+  const id = r.headers()['x-message-id'];
+  const open = await ok(request, baseURL, topic, 'list_tasks', {});
+  expect(open.tasks.map((t) => t.id)).toEqual([id]);
+  expect(open.tasks[0].tags).toEqual(['todo', 'urgent']);
+
+  // A marker posted with a trailing newline (echo $id | curl --data-binary @-)
+  // ticks the box in the UI, so it completes the task for agents too.
+  await request.post(`${baseURL}/${topic}`, { headers: { 'X-Tags': 'todo,done' }, data: `${id}\n` });
+  const done = await ok(request, baseURL, topic, 'list_tasks', { status: 'done' });
+  expect(done.tasks.map((t) => t.id)).toEqual([id]);
+});
+
+test('list_tasks pages with a cursor; long bodies are previewed in lists', async ({ request, baseURL }) => {
+  const topic = board('page');
+  const ids = [];
+  for (let i = 0; i < 5; i++) ids.push((await ok(request, baseURL, topic, 'create_task', { title: `t${i}` })).id);
+  const p1 = await ok(request, baseURL, topic, 'list_tasks', { limit: 3 });
+  expect(p1.tasks.map((t) => t.id)).toEqual(ids.slice(0, 3));
+  expect(p1.has_more).toBe(true);
+  const p2 = await ok(request, baseURL, topic, 'list_tasks', { limit: 3, after: p1.next_cursor });
+  expect(p2.tasks.map((t) => t.id)).toEqual(ids.slice(3));
+  expect(p2.has_more).toBe(false);
+
+  const long = 'x'.repeat(5000);
+  const { id } = await ok(request, baseURL, topic, 'post_message', { body: long });
+  const listed = await ok(request, baseURL, topic, 'read_messages', { limit: 1 });
+  expect(listed.messages[0]).toMatchObject({ id, truncated: true });
+  expect(listed.messages[0].body.length).toBeLessThan(long.length);
+  expect((await ok(request, baseURL, topic, 'get_message', { id })).body).toBe(long);
+});
+
+test('wait_for_messages honours the whole timeout; non-string method is rejected', async ({ request, baseURL }) => {
+  const topic = board('timeout');
+  const started = Date.now();
+  const r = await ok(request, baseURL, topic, 'wait_for_messages', { timeout_seconds: 2 });
+  expect(r.messages).toEqual([]);
+  expect(Date.now() - started).toBeGreaterThanOrEqual(1900);
+
+  const bad = await request.post(`${baseURL}/${topic}/mcp`, {
+    headers: { 'Content-Type': 'application/json' },
+    data: { jsonrpc: '2.0', id: 9, method: 5 },
+  });
+  expect(bad.status()).toBe(400);
+  expect((await bad.json()).error.code).toBe(-32600);
+});

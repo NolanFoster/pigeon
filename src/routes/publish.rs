@@ -5,7 +5,7 @@ use worker::wasm_bindgen::JsValue;
 use crate::budget::BudgetSnapshot;
 use crate::db;
 use crate::models::{
-    valid_author, valid_language_tag, valid_message_id, validate_topic, Message,
+    normalize_tags, valid_author, valid_language_tag, valid_message_id, validate_topic, Message,
     PushSubscriptionRecord,
 };
 
@@ -35,6 +35,10 @@ pub struct PublishInput {
     pub push_off: bool,
     pub author: Option<String>,
     pub reply_to: Option<String>,
+    /// X-Replaces: the id of the message this one is an edit of (the web UI
+    /// edits by republishing under a new id and deleting the old one). A
+    /// task's claim and the replies threaded under the old id move to the new.
+    pub replaces: Option<String>,
 }
 
 /// A publish the caller asked for wrongly: (HTTP status, message). The message
@@ -77,6 +81,9 @@ fn validate(input: &PublishInput) -> std::result::Result<(), PublishError> {
     let max_body = if input.encrypted { ENCRYPTED_MAX_BYTES } else { PLAINTEXT_MAX_BYTES };
     if input.body.len() > max_body {
         return Err(invalid(413, "Payload Too Large"));
+    }
+    if input.replaces.as_deref().is_some_and(|r| !valid_message_id(r)) {
+        return Err(invalid(400, "replaces invalid"));
     }
     if input.encrypted {
         return Ok(());
@@ -121,7 +128,7 @@ pub async fn publish(
     } else {
         (
             input.title,
-            input.tags,
+            input.tags.as_deref().and_then(normalize_tags),
             input.click,
             input.image,
             input.markdown,
@@ -132,10 +139,16 @@ pub async fn publish(
     };
 
     // A reply must answer a message that exists on this topic: a dangling
-    // reply_to renders as a thread with no root.
+    // reply_to renders as a thread with no root. An edit is the exception: it
+    // carries its original reply_to, and the parent may have been deleted
+    // since — the edit must not fail over that, so the link is dropped.
+    let mut reply_to = reply_to;
     if let Some(parent) = reply_to.as_deref() {
         if db::get_message(&d1, &topic, parent).await?.is_none() {
-            return Err(invalid(400, "reply_to not found"));
+            if input.replaces.is_none() {
+                return Err(invalid(400, "reply_to not found"));
+            }
+            reply_to = None;
         }
     }
 
@@ -163,6 +176,10 @@ pub async fn publish(
 
     // Insert into D1
     msg.seq = Some(db::insert_message(&d1, &msg).await?);
+
+    if let Some(old) = input.replaces.as_deref() {
+        db::rekey_replaced_message(&d1, &topic, old, &msg.id).await?;
+    }
     // Opportunistic receipt retention (§56): delete rows older than 24h for this
     // topic at the start of the publish. No cron, no Queue — this rides the
     // publish that already touches the table.
@@ -286,6 +303,7 @@ pub async fn handle(mut req: Request, ctx: RouteContext<Context>) -> Result<Resp
             push_off: false,
             author: headers.get("X-Author")?.or(headers.get("Author")?),
             reply_to: headers.get("X-Reply-To")?.or(headers.get("Reply-To")?),
+            replaces: headers.get("X-Replaces")?,
         };
         let push_header = headers.get("X-Push")?.or(headers.get("Push")?);
         (input, headers.get("Content-Length")?, push_header)

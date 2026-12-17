@@ -20,13 +20,17 @@ use crate::routes::publish::{publish, PublishError, PublishInput, Published};
 
 /// Newest first. `initialize` echoes the client's version when it is listed
 /// here and offers the first entry otherwise.
-const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 
 /// One JSON-RPC message. The largest legitimate one is a `post_message` with
 /// an 8 KB body, which JSON escaping can at most roughly double.
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 
-const READ_LIMIT_DEFAULT: u32 = 50;
+const READ_LIMIT_DEFAULT: u32 = 20;
+/// List views (read, wait, list_tasks) carry at most this much of each body,
+/// flagged `truncated`; get_message returns the whole thing. 20 full 8 KB
+/// bodies would already crowd an agent's context.
+const BODY_PREVIEW_BYTES: usize = 2000;
 const READ_LIMIT_MAX: u32 = 100;
 const WAIT_DEFAULT_SECS: u32 = 20;
 /// Kept under common MCP client tool timeouts, and short enough that a
@@ -85,8 +89,12 @@ pub async fn handle(mut req: Request, ctx: RouteContext<Context>) -> Result<Resp
         }
     };
 
-    let method = match obj.get("method").and_then(Value::as_str) {
-        Some(m) => m.to_string(),
+    let method = match obj.get("method") {
+        Some(Value::String(m)) => m.to_string(),
+        Some(_) => {
+            let id = obj.get("id").cloned().unwrap_or(Value::Null);
+            return rpc_error_response(id, INVALID_REQUEST, "method must be a string", 400);
+        }
         // A JSON-RPC response from the client: we never send requests, so
         // there is nothing to correlate it with. Accept and drop.
         None => return accepted(),
@@ -302,6 +310,7 @@ claimed — free to pick up; the default), claimed, done, or all.",
                 "type": "object",
                 "properties": {
                     "status": { "type": "string", "enum": ["open", "claimed", "done", "all"] },
+                    "after": { "type": "integer", "minimum": 0, "description": "Cursor: tasks with seq greater than this. Pass next_cursor to page." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": READ_LIMIT_MAX }
                 },
                 "additionalProperties": false
@@ -467,6 +476,7 @@ fn post_input(topic: &str, args: PostArgs) -> std::result::Result<PublishInput, 
         push_off: !push,
         author: args.author,
         reply_to: args.reply_to,
+        replaces: None,
     })
 }
 
@@ -527,14 +537,16 @@ async fn read_messages(ctx: &RouteContext<Context>, topic: &str, args: Value) ->
     }
     let q = seq_query(&args)?;
     let d1 = ctx.env.d1("DB").map_err(internal)?;
-    let (messages, more) = db::get_messages_by_seq(&d1, topic, &q).await.map_err(internal)?;
-    // "Newest N" when there is no cursor; the cursor still starts at the end so
-    // the next call moves forward. A board's newest cursor is its latest seq.
-    let cursor = match (q.after, messages.last().and_then(|m| m.seq)) {
-        (_, Some(s)) => s,
-        (Some(a), None) => a,
-        (None, None) => db::latest_seq(&d1, topic).await.map_err(internal)?,
+    // Without a cursor, an empty (or fully filtered) page still has to hand
+    // back a cursor. Read the board's latest seq *before* the page: read after,
+    // it could cover a matching message committed in between, which the agent
+    // would then never see.
+    let floor = match q.after {
+        Some(a) => a,
+        None => db::latest_seq(&d1, topic).await.map_err(internal)?,
     };
+    let (messages, more) = db::get_messages_by_seq(&d1, topic, &q).await.map_err(internal)?;
+    let cursor = messages.last().and_then(|m| m.seq).unwrap_or(floor);
     Ok(page(&messages, cursor, q.after.is_some() && more, q.after.is_none() && more))
 }
 
@@ -563,10 +575,13 @@ async fn wait_for_messages(ctx: &RouteContext<Context>, topic: &str, args: Value
             return Ok(page(&messages, cursor, more, false));
         }
         let now = Date::now().as_millis();
-        if now + WAIT_POLL_MS > deadline {
+        if now >= deadline {
             return Ok(page(&[], after, false, false));
         }
-        Delay::from(std::time::Duration::from_millis(WAIT_POLL_MS)).await;
+        // Sleep to the next poll or to the deadline, whichever is first; the
+        // loop then queries once more, so the full timeout is honoured.
+        let nap = (deadline - now).min(WAIT_POLL_MS);
+        Delay::from(std::time::Duration::from_millis(nap)).await;
     }
 }
 
@@ -583,14 +598,14 @@ async fn get_message(ctx: &RouteContext<Context>, topic: &str, args: Value) -> T
     }
     let d1 = ctx.env.d1("DB").map_err(internal)?;
     match db::get_message(&d1, topic, &args.id).await.map_err(internal)? {
-        Some(m) => Ok(compact(&m)),
+        Some(m) => Ok(compact(&m, true)),
         None => Err(format!("no message {} on this board", args.id)),
     }
 }
 
 fn page(messages: &[Message], next_cursor: i64, has_more: bool, older_omitted: bool) -> Value {
     let mut v = json!({
-        "messages": messages.iter().map(compact).collect::<Vec<_>>(),
+        "messages": messages.iter().map(|m| compact(m, false)).collect::<Vec<_>>(),
         "next_cursor": next_cursor,
         "has_more": has_more,
     });
@@ -602,8 +617,9 @@ fn page(messages: &[Message], next_cursor: i64, has_more: bool, older_omitted: b
 
 /// The agent-facing shape of a message: only what an agent reads, no push or
 /// UI fields. An end-to-end encrypted body is opaque ciphertext to the server,
-/// so it is flagged and left out rather than handed over as noise.
-fn compact(m: &Message) -> Value {
+/// so it is flagged and left out rather than handed over as noise. Without
+/// `full`, a long body is cut to BODY_PREVIEW_BYTES and flagged `truncated`.
+fn compact(m: &Message, full: bool) -> Value {
     let mut v = json!({
         "id": m.id,
         "seq": m.seq,
@@ -629,7 +645,16 @@ fn compact(m: &Message) -> Value {
             v["tags"] = json!(list);
         }
     }
-    v["body"] = json!(m.message);
+    if !full && m.message.len() > BODY_PREVIEW_BYTES {
+        let mut cut = BODY_PREVIEW_BYTES;
+        while !m.message.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        v["body"] = json!(&m.message[..cut]);
+        v["truncated"] = json!(true);
+    } else {
+        v["body"] = json!(m.message);
+    }
     v
 }
 
@@ -761,6 +786,7 @@ async fn create_task(ctx: &RouteContext<Context>, topic: &str, args: Value) -> T
 #[serde(deny_unknown_fields)]
 struct ListTasksArgs {
     status: Option<String>,
+    after: Option<i64>,
     limit: Option<u32>,
 }
 
@@ -775,7 +801,7 @@ fn task_status(s: Option<&str>) -> std::result::Result<TaskStatus, String> {
 }
 
 fn task_json(t: &Task) -> Value {
-    let mut v = compact(&t.message);
+    let mut v = compact(&t.message, false);
     let status = if t.done {
         "done"
     } else if t.claimed_by.is_some() {
@@ -803,9 +829,19 @@ async fn list_tasks(ctx: &RouteContext<Context>, topic: &str, args: Value) -> To
     if !(1..=READ_LIMIT_MAX).contains(&limit) {
         return Err(format!("limit must be 1-{READ_LIMIT_MAX}"));
     }
+    let after = args.after.unwrap_or(0);
+    if after < 0 {
+        return Err("after must be >= 0".into());
+    }
     let d1 = ctx.env.d1("DB").map_err(internal)?;
-    let tasks = db::list_tasks(&d1, topic, status, now_secs(), limit).await.map_err(internal)?;
-    Ok(json!({ "tasks": tasks.iter().map(task_json).collect::<Vec<_>>() }))
+    let (tasks, has_more) =
+        db::list_tasks(&d1, topic, status, now_secs(), after, limit).await.map_err(internal)?;
+    let next_cursor = tasks.last().and_then(|t| t.message.seq).unwrap_or(after);
+    Ok(json!({
+        "tasks": tasks.iter().map(task_json).collect::<Vec<_>>(),
+        "next_cursor": next_cursor,
+        "has_more": has_more,
+    }))
 }
 
 #[derive(Deserialize)]
@@ -829,20 +865,45 @@ async fn claim_task(ctx: &RouteContext<Context>, topic: &str, args: Value) -> To
         return Err("task is already complete".into());
     }
     let now = now_secs();
+    if let Err(e) = db::prune_expired_claims(&d1, topic, now).await {
+        console_log!("claim prune failed: {:?}", e);
+    }
     let prior = db::get_active_claim(&d1, topic, &args.id, now).await.map_err(internal)?;
     let expires_at = now + lease;
-    if !db::try_claim_task(&d1, topic, &args.id, &who, now, expires_at).await.map_err(internal)? {
-        let holder = db::get_active_claim(&d1, topic, &args.id, now).await.map_err(internal)?;
-        return Err(match holder {
-            Some((by, exp)) => format!("already claimed by {by:?} until {exp} (unix seconds); pick another task"),
-            None => "claim lost a race; try again".into(),
-        });
+    take_claim(&d1, topic, &args.id, &who, now, expires_at).await?;
+    // complete_task posts its marker while holding the claim, then drops it.
+    // A claim that lands just after that drop must not send an agent off to
+    // work a finished task: re-check now that we hold it.
+    if db::task_is_done(&d1, topic, &args.id).await.map_err(internal)? {
+        let _ = db::release_claim(&d1, topic, &args.id, &who).await;
+        return Err("task is already complete".into());
     }
     let renewed = prior.as_ref().is_some_and(|(by, _)| *by == who);
     if !renewed {
         post_activity(ctx, topic, &args.id, &who, format!("Claimed by {who}")).await;
     }
     Ok(json!({ "claimed": true, "id": args.id, "claimed_by": who, "expires_at": expires_at, "renewed": renewed }))
+}
+
+/// The claim upsert, with a readable refusal naming the current holder.
+async fn take_claim(
+    d1: &D1Database,
+    topic: &str,
+    id: &str,
+    who: &str,
+    now: i64,
+    expires_at: i64,
+) -> std::result::Result<(), String> {
+    if db::try_claim_task(d1, topic, id, who, now, expires_at).await.map_err(internal)? {
+        return Ok(());
+    }
+    let holder = db::get_active_claim(d1, topic, id, now).await.map_err(internal)?;
+    Err(match holder {
+        Some((by, exp)) => format!(
+            "already claimed by {by:?} until {exp} (unix seconds); only the holder can work or complete it"
+        ),
+        None => "claim lost a race; try again".into(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -886,12 +947,18 @@ async fn complete_task(ctx: &RouteContext<Context>, topic: &str, args: Value) ->
     if db::task_is_done(&d1, topic, &args.id).await.map_err(internal)? {
         return Err("task is already complete".into());
     }
-    if let Some((by, exp)) = db::get_active_claim(&d1, topic, &args.id, now_secs()).await.map_err(internal)? {
-        if by != who {
-            return Err(format!(
-                "claimed by {by:?} until {exp} (unix seconds); only the holder can complete it"
-            ));
-        }
+    // Completing takes the claim first, with the same atomic upsert claim_task
+    // uses: it succeeds only if the task is unclaimed, lapsed, or already ours.
+    // So a concurrent claim_task either beats us (and we fail here) or comes
+    // after, and then finds the marker and backs off.
+    let now = now_secs();
+    take_claim(&d1, topic, &args.id, &who, now, now + LEASE_DEFAULT_SECS).await?;
+    // Two completers racing on an unclaimed task: the loser of the claim
+    // already failed above; the winner may still find a marker from a
+    // completion that finished between our first check and the claim.
+    if db::task_is_done(&d1, topic, &args.id).await.map_err(internal)? {
+        let _ = db::delete_claim(&d1, topic, &args.id).await;
+        return Err("task is already complete".into());
     }
     let notify = args.notify.unwrap_or(false);
 
@@ -1018,7 +1085,7 @@ mod tests {
 
     #[test]
     fn compact_drops_ui_fields_and_splits_tags() {
-        let v = compact(&msg());
+        let v = compact(&msg(), false);
         assert_eq!(v["seq"], 7);
         assert_eq!(v["author"], "planner");
         assert_eq!(v["tags"], json!(["status", "blocked"]));
@@ -1028,18 +1095,31 @@ mod tests {
     }
 
     #[test]
+    fn list_views_truncate_long_bodies_on_a_char_boundary() {
+        let m = Message { message: "é".repeat(BODY_PREVIEW_BYTES), ..msg() };
+        let v = compact(&m, false);
+        assert_eq!(v["truncated"], true);
+        let body = v["body"].as_str().unwrap();
+        assert!(body.len() <= BODY_PREVIEW_BYTES);
+        assert!(body.chars().all(|c| c == 'é'));
+        let full = compact(&m, true);
+        assert!(full.get("truncated").is_none());
+        assert_eq!(full["body"].as_str().unwrap().len(), BODY_PREVIEW_BYTES * 2);
+    }
+
+    #[test]
     fn compact_hides_ciphertext() {
         let m = Message {
             title: Some("[encrypted]".into()),
             message: r#"{"v":1,"iv":"aa","ct":"bb"}"#.into(),
             ..msg()
         };
-        let v = compact(&m);
+        let v = compact(&m, false);
         assert_eq!(v["encrypted"], true);
         assert!(v.get("body").is_none());
         // A plaintext message that merely has that title is still readable.
         let m = Message { title: Some("[encrypted]".into()), ..msg() };
-        assert!(compact(&m).get("body").is_some());
+        assert!(compact(&m, false).get("body").is_some());
     }
 
     #[test]

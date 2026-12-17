@@ -44,6 +44,14 @@ pub fn valid_author(author: &str) -> bool {
         && !author.chars().any(|c| c.is_control())
 }
 
+/// Canonical stored form of a tag list: each tag trimmed, empties dropped,
+/// joined with a bare comma. The web UI splits on commas and trims, so it
+/// renders the same tags; SQL tag matching (`',' || tags || ','`) relies on it.
+pub fn normalize_tags(tags: &str) -> Option<String> {
+    let list: Vec<&str> = tags.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
+    (!list.is_empty()).then(|| list.join(","))
+}
+
 /// A message id as Pigeon issues them (a UUID), or anything shaped closely
 /// enough to be one: 1-64 ASCII alphanumerics and dashes. Used to validate
 /// `reply_to` before it is bound into a query.
@@ -321,6 +329,15 @@ mod tests {
         assert!(valid_author(&"a".repeat(64)));
         assert!(!valid_author("bot\nX-Title: forged"));
         assert!(!valid_author("bot\u{0}"));
+    }
+
+    #[test]
+    fn normalize_tags_trims_each_tag_and_keeps_inner_spaces() {
+        assert_eq!(normalize_tags(" a , b ,c").as_deref(), Some("a,b,c"));
+        assert_eq!(normalize_tags("needs review, x").as_deref(), Some("needs review,x"));
+        assert_eq!(normalize_tags("todo,,done,").as_deref(), Some("todo,done"));
+        assert_eq!(normalize_tags(" , "), None);
+        assert_eq!(normalize_tags(""), None);
     }
 
     #[test]

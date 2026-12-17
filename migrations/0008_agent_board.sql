@@ -35,6 +35,16 @@ SELECT topic, MAX(seq) FROM messages GROUP BY topic;
 
 CREATE INDEX idx_messages_topic_seq ON messages(topic, seq);
 
+-- Tags are now stored normalized (each tag trimmed, joined by a bare comma;
+-- models::normalize_tags) so SQL can match `',' || tags || ','` exactly, the
+-- way the web UI splits and trims. Normalize existing rows the same way, for
+-- up to three spaces either side of a comma.
+UPDATE messages
+SET tags = TRIM(
+    REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(tags,
+        ' ,', ','), ', ', ','), ' ,', ','), ', ', ','), ' ,', ','), ', ', ','))
+WHERE tags IS NOT NULL;
+
 -- 4. task_claims — who is working on a `todo` message. A task is a message
 --    tagged `todo`; it is complete when a `todo,done` marker whose body is its
 --    id exists (the convention the web UI already writes and reads). A claim is

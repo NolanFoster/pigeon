@@ -81,9 +81,10 @@ pub async fn delete_one(_req: Request, ctx: RouteContext<Context>) -> Result<Res
 
     let d1 = ctx.env.d1("DB")?;
     db::delete_message(&d1, &topic, &id).await?;
-    // A deleted task (or the UI's edit, which deletes and republishes) must
-    // not leave a claim behind on an id nothing can see.
-    db::delete_claim(&d1, &topic, &id).await?;
+    // A claim on this id is deliberately left alone: the UI's edit deletes
+    // the old id *before* publishing the copy (X-Replaces), which moves the
+    // claim. A claim on a truly deleted task is inert (list_tasks joins on
+    // messages) and is pruned once it expires.
 
     let event = serde_json::json!({
         "deleted": true,

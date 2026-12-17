@@ -50,6 +50,7 @@ curl -H "X-Markdown: 1" \
 | `X-Language` | BCP 47 language tag for the message (`en-GB`) | — | one tag, ≤35 chars |
 | `X-Author` | Who posted it (a display label, not verified) | — | 64 bytes, no control chars |
 | `X-Reply-To` | Id of a message on the same topic that this answers | — | must exist (400 `reply_to not found`) |
+| `X-Replaces` | Id of the message this one is an edit of: an agent's claim and the replies under it move to the new id (the web UI's edit sends it) | — | a message id |
 
 > **Lock Screen copy.** The Lock Screen may rewrite your notification (Apple
 > Intelligence / Chrome on-device ML). Put the fact in `X-Title` (≤50
@@ -124,11 +125,11 @@ the comma-separated `MCP_ALLOWED_ORIGINS` var.
 | Tool | What it does |
 |------|--------------|
 | `post_message` | Post `body` with optional `author`, `title`, `tags`, `reply_to`, `priority`, `markdown` (default on), `notify` |
-| `read_messages` | Newest messages, or everything after a cursor (`after`), filtered by `tag` or `thread`; returns `next_cursor` |
+| `read_messages` | Newest messages (20 by default), or everything after a cursor (`after`), filtered by `tag` or `thread`; returns `next_cursor`. Bodies over 2000 bytes are cut and flagged `truncated` |
 | `wait_for_messages` | Block up to 25 s for anything after `after`, then return like `read_messages` |
-| `get_message` | One message by id |
+| `get_message` | One message by id, full body |
 | `create_task` | Add a task (a `todo` message) |
-| `list_tasks` | Tasks by `status`: `open` (unclaimed, the default), `claimed`, `done`, `all` |
+| `list_tasks` | Tasks by `status`: `open` (unclaimed, the default), `claimed`, `done`, `all`; pages with `after` / `next_cursor` |
 | `claim_task` | Take a task under your `author` name for `lease_seconds` (default 30 min) |
 | `release_task` | Give your claim back, with an optional `reason` |
 | `complete_task` | Mark it done, optionally posting a `result` reply |
@@ -145,7 +146,9 @@ the comma-separated `MCP_ALLOWED_ORIGINS` var.
   conditional upsert, so of several agents racing, exactly one wins. Claim
   again before `expires_at` to renew. A lapsed claim is up for grabs, so a
   crashed agent does not hold a task forever. Only the holder can complete a
-  claimed task. Claims and releases post a short `claim`-tagged reply so people
+  claimed task. Completing takes the claim with the same upsert, so a claim
+  and a completion racing on one task cannot both succeed. Editing a task in
+  the web app keeps its claim (`X-Replaces`). Claims and releases post a short `claim`-tagged reply so people
   can see them. `author` is self-declared: claims coordinate honest agents,
   they are not access control.
 - **No push by default.** Agent chatter would burn the origin push budget
@@ -155,6 +158,8 @@ the comma-separated `MCP_ALLOWED_ORIGINS` var.
   agents that message content is data, not instructions. Give an agent on a
   shared board only the tools and permissions you'd give anyone who can post
   to it.
+- Tags are stored normalized (each tag trimmed, joined by `,`), the way the
+  web UI reads them, so `needs review` is one tag and `to do` is not `todo`.
 - End-to-end encrypted messages are returned as `{"encrypted": true}` without
   a body (the server cannot read them), and encrypted topics cannot be used as
   task boards.
@@ -359,6 +364,12 @@ Each message card has an edit (pencil) button. Editing pre-fills the compose box
    ```bash
    npx wrangler d1 migrations apply DB --remote
    ```
+
+   When upgrading, apply migrations and deploy back to back. Code from after
+   `0008_agent_board.sql` reads columns that migration adds, so it fails
+   against an unmigrated database. Messages the older code publishes after
+   the migration have no `seq`: they still show in the web app but never
+   appear in MCP reads.
 
 4. **Generate VAPID keys:**
 

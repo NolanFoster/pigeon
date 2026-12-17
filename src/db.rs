@@ -84,9 +84,10 @@ pub async fn get_messages_by_seq(
 ) -> Result<(Vec<Message>, bool)> {
     let limit = q.limit.clamp(1, 500) as usize;
     // ?2 tag, ?3 thread: NULL disables the filter. instr() rather than LIKE so
-    // a tag containing % or _ is matched literally.
+    // a tag containing % or _ is matched literally. Tags are stored normalized
+    // (models::normalize_tags, migration 0008), so no per-row trimming.
     let filters = "topic = ?1 AND seq IS NOT NULL
-         AND (?2 IS NULL OR instr(',' || REPLACE(COALESCE(tags, ''), ' ', '') || ',', ',' || ?2 || ',') > 0)
+         AND (?2 IS NULL OR instr(',' || COALESCE(tags, '') || ',', ',' || ?2 || ',') > 0)
          AND (?3 IS NULL OR id = ?3 OR reply_to = ?3)";
     let tag = q.tag.as_deref().map_or(JsValue::NULL, JsValue::from_str);
     let thread = q.thread.as_deref().map_or(JsValue::NULL, JsValue::from_str);
@@ -182,21 +183,40 @@ pub async fn get_messages_since(
     }
 }
 
-// SQL fragment: true when the comma-separated `tags` column of `alias`
-// contains `tag` exactly (spaces after commas tolerated, like the UI's split).
+// SQL fragment: true when the normalized `tags` column of `alias` contains
+// `tag` exactly. `tag` is always a constant from this file, never input.
 fn has_tag(alias: &str, tag: &str) -> String {
-    format!("instr(',' || REPLACE(COALESCE({alias}.tags, ''), ' ', '') || ',', ',{tag},') > 0")
+    format!("instr(',' || COALESCE({alias}.tags, '') || ',', ',{tag},') > 0")
 }
 
-/// A task's completion marker: a `todo,done` message whose body is the task
-/// id. Matches the web UI's `isTodoMarker` + `getDoneTodoIds`.
-fn done_marker_for(task_alias: &str) -> String {
-    format!(
-        "SELECT 1 FROM messages d WHERE d.topic = {task_alias}.topic AND {} AND {} \
-         AND trim(d.message) = {task_alias}.id",
-        has_tag("d", "todo"),
-        has_tag("d", "done")
-    )
+// The id a completion marker points at: its body, trimmed of the whitespace
+// JavaScript's String.trim() strips (the UI reads markers that way).
+fn marker_ref(alias: &str) -> String {
+    format!("trim({alias}.message, ' ' || char(9, 10, 13))")
+}
+
+/// Move what hangs off an edited message to its replacement: an agent's claim
+/// on it and the replies threaded under it. One batch, one transaction.
+pub async fn rekey_replaced_message(db: &D1Database, topic: &str, old: &str, new: &str) -> Result<()> {
+    let binds = [JsValue::from_str(topic), JsValue::from_str(old), JsValue::from_str(new)];
+    db.batch(vec![
+        db.prepare("UPDATE task_claims SET task_id = ?3 WHERE topic = ?1 AND task_id = ?2")
+            .bind(&binds)?,
+        db.prepare("UPDATE messages SET reply_to = ?3 WHERE topic = ?1 AND reply_to = ?2")
+            .bind(&binds)?,
+    ])
+    .await?;
+    Ok(())
+}
+
+/// Drop lapsed claims on a topic. They are already ignored everywhere; this
+/// only keeps claims on deleted tasks from accumulating.
+pub async fn prune_expired_claims(db: &D1Database, topic: &str, now: i64) -> Result<()> {
+    db.prepare("DELETE FROM task_claims WHERE topic = ?1 AND expires_at <= ?2")
+        .bind(&[JsValue::from_str(topic), JsValue::from(now as f64)])?
+        .run()
+        .await?;
+    Ok(())
 }
 
 /// The active claim on a task, if any: `(claimed_by, expires_at)`.
@@ -305,8 +325,10 @@ pub async fn delete_claims_for_topic(db: &D1Database, topic: &str) -> Result<()>
 /// True when a completion marker for `task_id` exists on the topic.
 pub async fn task_is_done(db: &D1Database, topic: &str, task_id: &str) -> Result<bool> {
     let sql = format!(
-        "SELECT EXISTS({}) AS done FROM (SELECT ?1 AS topic, ?2 AS id) t",
-        done_marker_for("t")
+        "SELECT EXISTS(SELECT 1 FROM messages d WHERE d.topic = ?1 AND {} AND {} AND {} = ?2) AS done",
+        has_tag("d", "todo"),
+        has_tag("d", "done"),
+        marker_ref("d"),
     );
     let v = db
         .prepare(&sql)
@@ -337,35 +359,49 @@ pub struct Task {
 }
 
 /// The tasks on a topic (messages tagged `todo` that are not themselves
-/// completion markers), oldest first, filtered by status.
+/// completion markers), oldest first, after the `after` seq cursor, filtered
+/// by status. Returns `(tasks, has_more)`.
+///
+/// Markers are aggregated once per call (the `markers` CTE) and joined, so the
+/// cost is one pass over the topic rather than one per task.
 pub async fn list_tasks(
     db: &D1Database,
     topic: &str,
     status: TaskStatus,
     now: i64,
+    after: i64,
     limit: u32,
-) -> Result<Vec<Task>> {
+) -> Result<(Vec<Task>, bool)> {
     let status_filter = match status {
-        TaskStatus::Open => "WHERE done = 0 AND claimed_by IS NULL",
-        TaskStatus::Claimed => "WHERE done = 0 AND claimed_by IS NOT NULL",
-        TaskStatus::Done => "WHERE done = 1",
+        TaskStatus::Open => "AND done = 0 AND claimed_by IS NULL",
+        TaskStatus::Claimed => "AND done = 0 AND claimed_by IS NOT NULL",
+        TaskStatus::Done => "AND done = 1",
         TaskStatus::All => "",
     };
-    let marker = done_marker_for("m");
+    let limit = limit.clamp(1, 500) as usize;
     let sql = format!(
-        "SELECT * FROM (
+        "WITH markers AS (
+             SELECT {dref} AS ref, MIN(d.seq) AS first_seq
+             FROM messages d
+             WHERE d.topic = ?1 AND {dt} AND {dd}
+             GROUP BY ref
+         ),
+         tasks AS (
              SELECT m.id, m.topic, m.title, m.message, m.priority, m.tags, m.click, m.image,
                     m.markdown, m.language, m.seq, m.author, m.reply_to, m.created_at,
                     c.claimed_by, c.expires_at AS claim_expires_at,
-                    EXISTS({marker}) AS done,
-                    (SELECT d.author FROM messages d WHERE d.topic = m.topic AND {dt} AND {dd}
-                       AND trim(d.message) = m.id ORDER BY d.seq LIMIT 1) AS completed_by
+                    (mk.ref IS NOT NULL) AS done,
+                    (SELECT f.author FROM messages f
+                      WHERE f.topic = ?1 AND f.seq = mk.first_seq) AS completed_by
              FROM messages m
+             LEFT JOIN markers mk ON mk.ref = m.id
              LEFT JOIN task_claims c
                     ON c.topic = m.topic AND c.task_id = m.id AND c.expires_at > ?2
-             WHERE m.topic = ?1 AND {mt} AND NOT {md}
-         ) {status_filter}
-         ORDER BY seq ASC LIMIT ?3",
+             WHERE m.topic = ?1 AND m.seq > ?3 AND {mt} AND NOT {md}
+         )
+         SELECT * FROM tasks WHERE 1 = 1 {status_filter}
+         ORDER BY seq ASC LIMIT ?4",
+        dref = marker_ref("d"),
         dt = has_tag("d", "todo"),
         dd = has_tag("d", "done"),
         mt = has_tag("m", "todo"),
@@ -376,12 +412,14 @@ pub async fn list_tasks(
         .bind(&[
             JsValue::from_str(topic),
             JsValue::from(now as f64),
-            JsValue::from(limit.clamp(1, 500) as f64),
+            JsValue::from(after as f64),
+            JsValue::from((limit + 1) as f64),
         ])?
         .all()
         .await?;
     let rows: Vec<TaskRow> = result.results()?;
-    Ok(rows.into_iter().map(Task::from).collect())
+    let has_more = rows.len() > limit;
+    Ok((rows.into_iter().take(limit).map(Task::from).collect(), has_more))
 }
 
 pub async fn get_message(
