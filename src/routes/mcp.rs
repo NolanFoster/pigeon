@@ -842,18 +842,35 @@ fn compact(m: &Message, full: bool) -> Value {
 /// fixed `[encrypted]` title the server stores and the envelope shape the
 /// client writes (see public/crypto.js).
 fn is_encrypted_envelope(m: &Message) -> bool {
-    m.title.as_deref() == Some("[encrypted]") && valid_envelope(&m.message)
+    m.title.as_deref() == Some("[encrypted]") && envelope_value(&m.message).is_some()
 }
 
+/// Clients refuse to derive keys above this many PBKDF2 iterations (see
+/// public/crypto.js), so an envelope asking for more could never be read.
+const MAX_PBKDF2_ITERATIONS: u64 = 10_000_000;
+
 /// The shape public/crypto.js writes: `{v: 1, alg, kdf: {salt, iter}, iv, ct}`.
-fn valid_envelope(s: &str) -> bool {
-    let Ok(v) = serde_json::from_str::<Value>(s) else { return false };
-    v.get("v").and_then(Value::as_i64) == Some(1)
+/// This recognizes stored ciphertext, which is handed to clients as it is
+/// even when they won't be able to open it.
+fn envelope_value(s: &str) -> Option<Value> {
+    let v = serde_json::from_str::<Value>(s).ok()?;
+    let shaped = v.get("v").and_then(Value::as_i64) == Some(1)
         && v.get("alg").and_then(Value::as_str) == Some("A256GCM-PBKDF2")
         && v.pointer("/kdf/salt").is_some_and(Value::is_string)
         && v.pointer("/kdf/iter").is_some_and(Value::is_number)
         && v.get("iv").is_some_and(Value::is_string)
-        && v.get("ct").is_some_and(Value::is_string)
+        && v.get("ct").is_some_and(Value::is_string);
+    shaped.then_some(v)
+}
+
+/// An envelope a client may post: the right shape, with a KDF cost every
+/// client will derive a key for.
+fn valid_envelope(s: &str) -> bool {
+    envelope_value(s).is_some_and(|v| {
+        v.pointer("/kdf/iter")
+            .and_then(Value::as_u64)
+            .is_some_and(|i| (1..=MAX_PBKDF2_ITERATIONS).contains(&i))
+    })
 }
 
 /// On an encrypted board every note the server posts for an agent must come
@@ -1610,6 +1627,14 @@ mod tests {
         assert!(valid_envelope(ENVELOPE));
         assert!(!valid_envelope(r#"{"v":1,"iv":"aa","ct":"bb"}"#));
         assert!(!valid_envelope("hello"));
+        // Clients can't derive keys for these, so the board refuses them.
+        let with_iter = |iter: &str| {
+            format!(r#"{{"v":1,"alg":"A256GCM-PBKDF2","kdf":{{"salt":"c2FsdA","iter":{iter}}},"iv":"aa","ct":"bb"}}"#)
+        };
+        assert!(valid_envelope(&with_iter("600000")));
+        for bad in ["0", "-1", "1.5", "10000001", "1e12", "\"600000\""] {
+            assert!(!valid_envelope(&with_iter(bad)), "iter {bad}");
+        }
 
         let i = post(json!({ "envelope": ENVELOPE, "tags": ["~t1"], "author": "~a" })).unwrap();
         assert!(i.encrypted);

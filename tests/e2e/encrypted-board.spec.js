@@ -186,10 +186,46 @@ test('tasks work end to end through bridges without the server learning names', 
   expect(result).toMatchObject({ title: 'Done: Rotate the API keys', author: 'worker-alpha', tags: ['result'] });
   expect(thread.messages.some((m) => m.body === 'Claimed by worker-alpha')).toBe(true);
 
+  // The server's own claim and result notes carry plain tags, and filtering on
+  // those tags finds them.
+  const claims = await ok(lead, 'read_messages', { tag: 'claim', after: 0 });
+  expect(claims.messages.map((m) => m.body)).toEqual(['Claimed by worker-alpha']);
+  const results = await ok(lead, 'read_messages', { tag: 'result', after: 0 });
+  expect(results.messages.map((m) => m.id)).toEqual([done.result_id]);
+
   const raw = await rawBoard(request, baseURL, board.topic);
   for (const secret of ['Rotate', 'staging', 'coordinator', 'worker-alpha', 'worker-bravo', 'security', 'revoked']) {
     expect(raw).not.toContain(secret);
   }
+});
+
+test('a malformed envelope is unreadable without breaking reads', async ({ request, baseURL }) => {
+  const { file, board } = newBoard(baseURL);
+  const w1 = agent(file);
+  await ok(w1, 'post_message', { body: 'still readable', author: 'worker-alpha' });
+
+  // Anyone who knows the topic can post an envelope with hostile KDF settings:
+  // zero iterations make key derivation throw, and a huge count would stall it.
+  const iv = 'AAAAAAAAAAAAAAAA';
+  for (const iter of [0, 1e12, 1.5]) {
+    const res = await request.post(`${baseURL}/${board.topic}`, {
+      headers: { 'X-Encrypted': '1' },
+      data: JSON.stringify({ v: 1, alg: 'A256GCM-PBKDF2', kdf: { salt: 'c2FsdA', iter }, iv, ct: 'AAAAAAAAAAAAAAAAAAAAAA' }),
+    });
+    expect(res.status()).toBe(200);
+  }
+
+  const page = await ok(w1, 'read_messages', { after: 0 });
+  expect(page.messages).toHaveLength(4);
+  expect(page.messages[0]).toMatchObject({ body: 'still readable', author: 'worker-alpha' });
+  for (const m of page.messages.slice(1)) expect(m.undecryptable).toBe(true);
+
+  // The board's own MCP endpoint refuses such envelopes outright.
+  const direct_ = await direct(request, baseURL, board.topic, 'tools/call', {
+    name: 'post_message',
+    arguments: { envelope: JSON.stringify({ v: 1, alg: 'A256GCM-PBKDF2', kdf: { salt: 'c2FsdA', iter: 0 }, iv, ct: 'AA' }) },
+  });
+  expect(direct_.result.isError).toBe(true);
 });
 
 test('the web app and agents read and act on the same encrypted board', async ({ page, request, baseURL }) => {

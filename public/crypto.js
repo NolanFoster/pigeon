@@ -10,7 +10,8 @@
 // The server never sees the passphrase or derived key.
 //
 // Encrypted agent boards (bridge/pigeon-bridge.mjs) also send routing metadata
-// in the clear: task-structure tags (todo, done, human) as they are, and every
+// in the clear: the task-structure tags (todo, done, human) and the tags of the
+// server's claim and result notes (claim, result) as they are, and every
 // other tag and author name as an opaque token, `~` + 22 base64url chars — the
 // first 16 bytes of HMAC-SHA-256(tokenKey, value). tokenKey is PBKDF2 of the
 // passphrase with salt "pigeon-token:<topic>", so every client holding the
@@ -86,7 +87,12 @@ const IV_BYTES = 12;
     return '~' + b64uEncode(new Uint8Array(mac).slice(0, 16));
   }
 
-  const STRUCTURAL_TAGS = ['todo', 'done', 'human'];
+  // Tags the server must read (task structure) or writes itself on the claim
+  // and result notes it posts for agents. Every other tag is a token.
+  const STRUCTURAL_TAGS = ['todo', 'done', 'human', 'claim', 'result'];
+  // Envelopes come from anyone who knows the topic: refuse KDF costs that
+  // would fail or stall key derivation.
+  const MAX_PBKDF2_ITERATIONS = 10000000;
 
   // Comma-separated tags -> the comma-separated form sent in the clear.
   async function routeTags(tokenKey, tags) {
@@ -121,7 +127,9 @@ const IV_BYTES = 12;
     let obj;
     try { obj = JSON.parse(str); } catch { return null; }
     if (!obj || obj.v !== ENVELOPE_VERSION || obj.alg !== ENVELOPE_ALG) return null;
-    if (!obj.kdf || typeof obj.kdf.salt !== 'string' || typeof obj.kdf.iter !== 'number') return null;
+    if (!obj.kdf || typeof obj.kdf.salt !== 'string') return null;
+    const iter = obj.kdf.iter;
+    if (!Number.isInteger(iter) || iter < 1 || iter > MAX_PBKDF2_ITERATIONS) return null;
     if (typeof obj.iv !== 'string' || typeof obj.ct !== 'string') return null;
     return obj;
   }

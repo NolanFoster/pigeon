@@ -232,7 +232,8 @@ claude mcp add pigeon -e PIGEON_BOARD_FILE=~/.config/pigeon/<topic>.key -- node 
 
 - **What the server sees.**
   - Ciphertext for titles, bodies, results, claim notes, tags and author names.
-  - The structural tags in plaintext: `todo`, `done`, `human`.
+  - The structural tags in plaintext: `todo`, `done`, `human`, and `claim` and
+    `result` on the notes the server posts for claims and results.
   - Reply links, timestamps and sizes.
   - Opaque tokens in place of author names, other tags and `for-<agent>`
     assignments: `~` followed by 22 characters, a truncated HMAC-SHA-256 under

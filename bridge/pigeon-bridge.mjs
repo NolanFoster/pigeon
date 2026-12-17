@@ -6,7 +6,8 @@
 // reads, so the server — and anyone who learns the board's URL — sees only:
 //   - ciphertext (titles, bodies, results, notes)
 //   - task structure: which messages are tasks, and whether each is open,
-//     claimed or done (the plain tags `todo`, `done`, `human`)
+//     claimed or done (the plain tags `todo`, `done`, `human`), and which are
+//     the claim and result notes the server posts (`claim`, `result`)
 //   - reply links, timestamps and sizes
 //   - opaque tokens in place of author names and tags (`~` + 22 chars), so
 //     the server can still match a claim to its holder and an assignment to
@@ -38,7 +39,12 @@ const subtle = webcrypto.subtle;
 const ENVELOPE_VERSION = 1;
 const ENVELOPE_ALG = 'A256GCM-PBKDF2';
 const PBKDF2_ITERATIONS = 600000;
-const STRUCTURAL_TAGS = new Set(['todo', 'done', 'human']);
+// Envelopes come from anyone who knows the topic: refuse KDF costs that would
+// fail or stall key derivation instead of deriving whatever they ask for.
+const MAX_PBKDF2_ITERATIONS = 10000000;
+// Tags the server must read (task structure) or writes itself on the notes it
+// posts for claims and results. Every other tag is a token.
+const STRUCTURAL_TAGS = new Set(['todo', 'done', 'human', 'claim', 'result']);
 const TOKEN_RE = /~[A-Za-z0-9_-]{22}/g;
 const HAS_TOKEN = /~[A-Za-z0-9_-]{22}/;
 const PREVIEW_BYTES = 2000;
@@ -125,7 +131,12 @@ export async function seal(key, fields, salt, iter) {
 function parseEnvelope(str) {
   try {
     const o = JSON.parse(str);
-    if (o && o.v === ENVELOPE_VERSION && o.alg === ENVELOPE_ALG && o.kdf && typeof o.iv === 'string' && typeof o.ct === 'string') return o;
+    if (
+      o && o.v === ENVELOPE_VERSION && o.alg === ENVELOPE_ALG &&
+      o.kdf && typeof o.kdf.salt === 'string' &&
+      Number.isInteger(o.kdf.iter) && o.kdf.iter >= 1 && o.kdf.iter <= MAX_PBKDF2_ITERATIONS &&
+      typeof o.iv === 'string' && typeof o.ct === 'string'
+    ) return o;
   } catch { /* not an envelope */ }
   return null;
 }
@@ -226,12 +237,14 @@ export class Bridge {
     const env = parseEnvelope(envelope);
     if (!env) return null;
     const cacheKey = `${env.kdf.salt}|${env.kdf.iter}`;
-    let key = this.keyCache.get(cacheKey);
-    if (!key) {
-      key = await deriveKey(this.board.passphrase, env.kdf.salt, env.kdf.iter);
-      this.keyCache.set(cacheKey, key);
-    }
     try {
+      // A message whose key can't be derived is as unreadable as one that
+      // fails to decrypt: it must not break the read it arrived in.
+      let key = this.keyCache.get(cacheKey);
+      if (!key) {
+        key = await deriveKey(this.board.passphrase, env.kdf.salt, env.kdf.iter);
+        this.keyCache.set(cacheKey, key);
+      }
       const pt = await subtle.decrypt({ name: 'AES-GCM', iv: unb64u(env.iv) }, key, unb64u(env.ct));
       return JSON.parse(dec(pt));
     } catch {
