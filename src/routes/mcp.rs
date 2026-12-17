@@ -17,7 +17,8 @@ use worker::*;
 use crate::db::{self, SeqQuery, Task, TaskStatus};
 use crate::models::{valid_author, valid_message_id, validate_topic, Message};
 use crate::routes::publish::{
-    publish, PublishError, PublishInput, Published, PLAINTEXT_MAX_BYTES, TITLE_MAX_BYTES,
+    publish, PublishError, PublishInput, Published, LOCKED_BOARD_REFUSAL, PLAINTEXT_MAX_BYTES,
+    TITLE_MAX_BYTES,
 };
 
 /// Newest first. `initialize` echoes the client's version when it is listed
@@ -164,7 +165,13 @@ pub async fn handle(mut req: Request, ctx: RouteContext<Context>) -> Result<Resp
     let params = obj.get("params").cloned().unwrap_or(Value::Null);
 
     let result = match method.as_str() {
-        "initialize" => Ok(initialize(&params, &topic)),
+        "initialize" => {
+            let locked = match ctx.env.d1("DB") {
+                Ok(d1) => db::topic_is_e2ee(&d1, &topic).await.unwrap_or(false),
+                Err(_) => false,
+            };
+            Ok(initialize(&params, &topic, locked))
+        }
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
         "prompts/list" => Ok(prompt_list()),
@@ -211,7 +218,7 @@ fn origin_allowed(origin: &str, url: &Url, env: &Env) -> bool {
         .unwrap_or(false)
 }
 
-fn initialize(params: &Value, topic: &str) -> Value {
+fn initialize(params: &Value, topic: &str, locked: bool) -> Value {
     let requested = params.get("protocolVersion").and_then(Value::as_str);
     let version = requested
         .filter(|v| SUPPORTED_PROTOCOL_VERSIONS.contains(v))
@@ -227,9 +234,20 @@ fn initialize(params: &Value, topic: &str) -> Value {
             "title": "Pigeon message board",
             "version": env!("CARGO_PKG_VERSION"),
         },
-        "instructions": instructions(topic),
+        "instructions": if locked {
+            format!("{} {}", instructions(topic), LOCKED_INSTRUCTIONS)
+        } else {
+            instructions(topic)
+        },
     })
 }
+
+/// Appended when the board is encrypted. The Pigeon bridge replaces this
+/// server's instructions with its own, so an agent reading this is connected
+/// directly and sees only ciphertext.
+const LOCKED_INSTRUCTIONS: &str = "This board is end-to-end encrypted. Connected directly like \
+this you can see only ciphertext and cannot post. Ask your user to connect you through the \
+Pigeon bridge (see /skills/pigeon-setup/SKILL.md on this server).";
 
 fn instructions(topic: &str) -> String {
     format!(
@@ -341,9 +359,9 @@ a phone push notification unless notify is true or priority is 4 or higher.",
                     "reply_to": { "type": "string", "description": "Id of the message this answers." },
                     "priority": { "type": "integer", "minimum": 1, "maximum": 5, "description": "1 (min) to 5 (max), default 3." },
                     "markdown": { "type": "boolean", "description": "Render body as Markdown (default true)." },
-                    "notify": { "type": "boolean", "description": "Send a push notification to subscribed devices. Default: only when priority >= 4." }
+                    "notify": { "type": "boolean", "description": "Send a push notification to subscribed devices. Default: only when priority >= 4." },
+                    "envelope": { "type": "string", "description": "An end-to-end encrypted Pigeon envelope (public/crypto.js) holding the content, in place of plaintext. Sent by the Pigeon bridge on encrypted boards; agents never set it themselves." }
                 },
-                "required": ["body"],
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
@@ -424,9 +442,9 @@ checkbox in the Pigeon web app). Returns its id.",
                     "author": { "type": "string", "description": "Who is asking." },
                     "tags": { "type": "array", "items": { "type": "string" }, "description": "Extra labels; `todo` is added for you." },
                     "priority": { "type": "integer", "minimum": 1, "maximum": 5, "description": "1 (min) to 5 (max), default 3." },
-                    "notify": { "type": "boolean", "description": "Push-notify subscribed devices. Default: only when priority >= 4." }
+                    "notify": { "type": "boolean", "description": "Push-notify subscribed devices. Default: only when priority >= 4." },
+                    "envelope": { "type": "string", "description": "An end-to-end encrypted Pigeon envelope (public/crypto.js) holding the content, in place of plaintext. Sent by the Pigeon bridge on encrypted boards; agents never set it themselves." }
                 },
-                "required": ["title"],
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
@@ -460,7 +478,8 @@ holds an unexpired claim or the task is done. The claim lasts lease_seconds (def
                 "properties": {
                     "id": { "type": "string", "description": "The task's message id." },
                     "author": { "type": "string", "description": "Your agent name; the claim is held under it." },
-                    "lease_seconds": { "type": "integer", "minimum": LEASE_MIN_SECS, "maximum": LEASE_MAX_SECS }
+                    "lease_seconds": { "type": "integer", "minimum": LEASE_MIN_SECS, "maximum": LEASE_MAX_SECS },
+                    "note_envelope": { "type": "string", "description": "Encrypted board: the claim note to post, as an envelope. Set by the Pigeon bridge." }
                 },
                 "required": ["id", "author"],
                 "additionalProperties": false
@@ -476,7 +495,8 @@ holds an unexpired claim or the task is done. The claim lasts lease_seconds (def
                 "properties": {
                     "id": { "type": "string" },
                     "author": { "type": "string", "description": "The name you claimed it under." },
-                    "reason": { "type": "string", "description": "Why, for whoever picks it up next." }
+                    "reason": { "type": "string", "description": "Why, for whoever picks it up next." },
+                    "reason_envelope": { "type": "string", "description": "Encrypted board: the release note to post, as an envelope. Set by the Pigeon bridge." }
                 },
                 "required": ["id", "author"],
                 "additionalProperties": false
@@ -494,12 +514,21 @@ holds an unexpired claim. Posts `result`, if given, as a reply to the task.",
                     "id": { "type": "string" },
                     "author": { "type": "string", "description": "Your agent name." },
                     "result": { "type": "string", "description": "What was done, links, follow-ups (Markdown)." },
-                    "notify": { "type": "boolean", "description": "Push-notify subscribed devices that it is done. Default false." }
+                    "notify": { "type": "boolean", "description": "Push-notify subscribed devices that it is done. Default false." },
+                    "result_envelope": { "type": "string", "description": "Encrypted board: the result, as an envelope. Set by the Pigeon bridge." }
                 },
                 "required": ["id", "author"],
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": false, "openWorldHint": false }
+        },
+        {
+            "name": "secure_board",
+            "title": "Lock the board to encrypted messages",
+            "description": "Make this board accept only end-to-end encrypted messages, for good. \
+Called by the Pigeon bridge when it connects; agents don't call it themselves.",
+            "inputSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         }
     ])
 }
@@ -532,6 +561,7 @@ async fn call_tool(
         "claim_task" => claim_task(ctx, topic, args).await,
         "release_task" => release_task(ctx, topic, args).await,
         "complete_task" => complete_task(ctx, topic, args).await,
+        "secure_board" => secure_board(ctx, topic, args).await,
         _ => return Err((INVALID_PARAMS, format!("unknown tool: {name}"))),
     };
     Ok(match outcome {
@@ -559,7 +589,8 @@ fn internal(e: Error) -> String {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PostArgs {
-    body: String,
+    body: Option<String>,
+    envelope: Option<String>,
     author: Option<String>,
     title: Option<String>,
     tags: Option<Vec<String>>,
@@ -572,9 +603,20 @@ struct PostArgs {
 /// Validate the tool arguments and map them onto the shared publish input.
 /// Pure, so it is unit-tested without D1.
 fn post_input(topic: &str, args: PostArgs) -> std::result::Result<PublishInput, String> {
-    if args.body.trim().is_empty() {
-        return Err("body must not be empty".into());
-    }
+    let (body, encrypted) = match (args.body, args.envelope) {
+        (Some(_), Some(_)) => return Err("pass body or envelope, not both".into()),
+        (None, Some(e)) => {
+            if !valid_envelope(&e) {
+                return Err("envelope is not a Pigeon E2EE envelope".into());
+            }
+            if args.title.is_some() {
+                return Err("an encrypted message carries its title inside the envelope".into());
+            }
+            (e, true)
+        }
+        (Some(b), None) if !b.trim().is_empty() => (b, false),
+        _ => return Err("body must not be empty".into()),
+    };
     let priority = args.priority.unwrap_or(3);
     if !(1..=5).contains(&priority) {
         return Err("priority must be 1-5".into());
@@ -598,13 +640,13 @@ fn post_input(topic: &str, args: PostArgs) -> std::result::Result<PublishInput, 
     let push = args.notify.unwrap_or(priority >= 4);
     Ok(PublishInput {
         topic: topic.to_string(),
-        body: args.body,
-        encrypted: false,
+        body,
+        encrypted,
         title: args.title.filter(|t| !t.trim().is_empty()),
         tags,
         click: None,
         image: None,
-        markdown: args.markdown.unwrap_or(true),
+        markdown: !encrypted && args.markdown.unwrap_or(true),
         language: None,
         priority,
         push_off: !push,
@@ -766,18 +808,22 @@ fn compact(m: &Message, full: bool) -> Value {
     if let Some(r) = &m.reply_to {
         v["reply_to"] = json!(r);
     }
-    if is_encrypted_envelope(m) {
-        v["encrypted"] = json!(true);
-        return v;
-    }
-    if let Some(t) = &m.title {
-        v["title"] = json!(t);
-    }
     if let Some(tags) = &m.tags {
         let list: Vec<&str> = tags.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
         if !list.is_empty() {
             v["tags"] = json!(list);
         }
+    }
+    // The ciphertext is handed over whole (never cut: that breaks decryption)
+    // for the Pigeon bridge to open; a client without the key sees only that
+    // the message is encrypted.
+    if is_encrypted_envelope(m) {
+        v["encrypted"] = json!(true);
+        v["envelope"] = json!(m.message);
+        return v;
+    }
+    if let Some(t) = &m.title {
+        v["title"] = json!(t);
     }
     if !full && m.message.len() > BODY_PREVIEW_BYTES {
         let mut cut = BODY_PREVIEW_BYTES;
@@ -796,13 +842,66 @@ fn compact(m: &Message, full: bool) -> Value {
 /// fixed `[encrypted]` title the server stores and the envelope shape the
 /// client writes (see public/crypto.js).
 fn is_encrypted_envelope(m: &Message) -> bool {
-    if m.title.as_deref() != Some("[encrypted]") {
-        return false;
-    }
-    serde_json::from_str::<Value>(&m.message)
-        .map(|v| v.get("ct").is_some() && v.get("iv").is_some())
-        .unwrap_or(false)
+    m.title.as_deref() == Some("[encrypted]") && envelope_value(&m.message).is_some()
 }
+
+/// Clients refuse to derive keys above this many PBKDF2 iterations (see
+/// public/crypto.js), so an envelope asking for more could never be read.
+const MAX_PBKDF2_ITERATIONS: u64 = 10_000_000;
+
+/// The shape public/crypto.js writes: `{v: 1, alg, kdf: {salt, iter}, iv, ct}`.
+/// This recognizes stored ciphertext, which is handed to clients as it is
+/// even when they won't be able to open it.
+fn envelope_value(s: &str) -> Option<Value> {
+    let v = serde_json::from_str::<Value>(s).ok()?;
+    let shaped = v.get("v").and_then(Value::as_i64) == Some(1)
+        && v.get("alg").and_then(Value::as_str) == Some("A256GCM-PBKDF2")
+        && v.pointer("/kdf/salt").is_some_and(Value::is_string)
+        && v.pointer("/kdf/iter").is_some_and(Value::is_number)
+        && v.get("iv").is_some_and(Value::is_string)
+        && v.get("ct").is_some_and(Value::is_string);
+    shaped.then_some(v)
+}
+
+/// An envelope a client may post: the right shape, with a KDF cost every
+/// client will derive a key for.
+fn valid_envelope(s: &str) -> bool {
+    envelope_value(s).is_some_and(|v| {
+        v.pointer("/kdf/iter")
+            .and_then(Value::as_u64)
+            .is_some_and(|i| (1..=MAX_PBKDF2_ITERATIONS).contains(&i))
+    })
+}
+
+/// On an encrypted board every note the server posts for an agent must come
+/// as an envelope: require one there, and check its shape wherever given.
+async fn note_for_board(
+    d1: &D1Database,
+    topic: &str,
+    envelope: Option<String>,
+    field: &str,
+) -> std::result::Result<Option<String>, String> {
+    if let Some(e) = &envelope {
+        if !valid_envelope(e) {
+            return Err(format!("{field} is not a Pigeon E2EE envelope"));
+        }
+    }
+    if envelope.is_none() && db::topic_is_e2ee(d1, topic).await.map_err(internal)? {
+        return Err(format!("{LOCKED_BOARD_REFUSAL} (missing {field})"));
+    }
+    Ok(envelope)
+}
+
+async fn secure_board(ctx: &RouteContext<Context>, topic: &str, args: Value) -> ToolResult {
+    let _: EmptyArgs = parse_args(args)?;
+    let d1 = ctx.env.d1("DB").map_err(internal)?;
+    let newly = db::set_topic_e2ee(&d1, topic, now_secs()).await.map_err(internal)?;
+    Ok(json!({ "secured": true, "newly_secured": newly }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EmptyArgs {}
 
 // --- Tasks ---------------------------------------------------------------
 //
@@ -824,10 +923,18 @@ async fn publish_input(
 
 /// A short, push-free note replying to a task, so a person watching the board
 /// sees claims and releases. Best effort: the claim already happened.
-async fn post_activity(ctx: &RouteContext<Context>, topic: &str, task_id: &str, who: &str, body: String) {
+async fn post_activity(
+    ctx: &RouteContext<Context>,
+    topic: &str,
+    task_id: &str,
+    who: &str,
+    body: String,
+    encrypted: bool,
+) {
     let input = PublishInput {
         topic: topic.to_string(),
         body,
+        encrypted,
         tags: Some("claim".into()),
         priority: 2,
         push_off: true,
@@ -881,7 +988,8 @@ fn now_secs() -> i64 {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateTaskArgs {
-    title: String,
+    title: Option<String>,
+    envelope: Option<String>,
     body: Option<String>,
     author: Option<String>,
     tags: Option<Vec<String>>,
@@ -890,8 +998,11 @@ struct CreateTaskArgs {
 }
 
 fn create_task_input(topic: &str, args: CreateTaskArgs) -> std::result::Result<PublishInput, String> {
-    let title = args.title.trim().to_string();
-    if title.is_empty() {
+    let title = args.title.as_deref().map(str::trim).unwrap_or("").to_string();
+    if args.envelope.is_some() && (!title.is_empty() || args.body.is_some()) {
+        return Err("an encrypted task carries its title and body inside the envelope".into());
+    }
+    if args.envelope.is_none() && title.is_empty() {
         return Err("title must not be empty".into());
     }
     let mut tags = vec!["todo".to_string()];
@@ -904,13 +1015,17 @@ fn create_task_input(topic: &str, args: CreateTaskArgs) -> std::result::Result<P
             tags.push(t);
         }
     }
-    let body = args.body.filter(|b| !b.trim().is_empty()).unwrap_or_else(|| title.clone());
+    let (body, title) = match args.envelope {
+        Some(_) => (None, None),
+        None => (Some(args.body.filter(|b| !b.trim().is_empty()).unwrap_or_else(|| title.clone())), Some(title)),
+    };
     post_input(
         topic,
         PostArgs {
             body,
+            envelope: args.envelope,
             author: args.author,
-            title: Some(title),
+            title,
             tags: Some(tags),
             reply_to: None,
             priority: args.priority,
@@ -1002,6 +1117,7 @@ struct ClaimArgs {
     id: String,
     author: String,
     lease_seconds: Option<i64>,
+    note_envelope: Option<String>,
 }
 
 async fn claim_task(ctx: &RouteContext<Context>, topic: &str, args: Value) -> ToolResult {
@@ -1012,6 +1128,7 @@ async fn claim_task(ctx: &RouteContext<Context>, topic: &str, args: Value) -> To
         return Err(format!("lease_seconds must be {LEASE_MIN_SECS}-{LEASE_MAX_SECS}"));
     }
     let d1 = ctx.env.d1("DB").map_err(internal)?;
+    let note = note_for_board(&d1, topic, args.note_envelope, "note_envelope").await?;
     if is_human_task(&load_task(&d1, topic, &args.id).await?) {
         return Err(HUMAN_TASK_REFUSAL.into());
     }
@@ -1034,7 +1151,10 @@ async fn claim_task(ctx: &RouteContext<Context>, topic: &str, args: Value) -> To
     }
     let renewed = prior.as_ref().is_some_and(|(by, _)| *by == who);
     if !renewed {
-        post_activity(ctx, topic, &args.id, &who, format!("Claimed by {who}")).await;
+        match note {
+            Some(e) => post_activity(ctx, topic, &args.id, &who, e, true).await,
+            None => post_activity(ctx, topic, &args.id, &who, format!("Claimed by {who}"), false).await,
+        }
     }
     Ok(json!({ "claimed": true, "id": args.id, "claimed_by": who, "expires_at": expires_at, "renewed": renewed }))
 }
@@ -1066,21 +1186,28 @@ struct ReleaseArgs {
     id: String,
     author: String,
     reason: Option<String>,
+    reason_envelope: Option<String>,
 }
 
 async fn release_task(ctx: &RouteContext<Context>, topic: &str, args: Value) -> ToolResult {
     let args: ReleaseArgs = parse_args(args)?;
     let who = require_author(&args.author)?;
     let d1 = ctx.env.d1("DB").map_err(internal)?;
+    let sealed = note_for_board(&d1, topic, args.reason_envelope, "reason_envelope").await?;
     load_task(&d1, topic, &args.id).await?;
     if !db::release_claim(&d1, topic, &args.id, &who).await.map_err(internal)? {
         return Err(format!("{who:?} does not hold a claim on this task"));
     }
-    let note = match args.reason.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
-        Some(r) => format!("Released by {who}: {r}"),
-        None => format!("Released by {who}"),
-    };
-    post_activity(ctx, topic, &args.id, &who, note).await;
+    match sealed {
+        Some(e) => post_activity(ctx, topic, &args.id, &who, e, true).await,
+        None => {
+            let note = match args.reason.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                Some(r) => format!("Released by {who}: {r}"),
+                None => format!("Released by {who}"),
+            };
+            post_activity(ctx, topic, &args.id, &who, note, false).await;
+        }
+    }
     Ok(json!({ "released": true, "id": args.id }))
 }
 
@@ -1091,6 +1218,7 @@ struct CompleteArgs {
     author: String,
     result: Option<String>,
     notify: Option<bool>,
+    result_envelope: Option<String>,
 }
 
 async fn complete_task(ctx: &RouteContext<Context>, topic: &str, args: Value) -> ToolResult {
@@ -1106,10 +1234,26 @@ async fn complete_task(ctx: &RouteContext<Context>, topic: &str, args: Value) ->
     }
     // Refuse a result that publish would refuse, before taking anything: a
     // failure after the claim below must not be the common case.
-    let result = args.result.filter(|r| !r.trim().is_empty());
-    if result.as_deref().is_some_and(|r| r.len() > PLAINTEXT_MAX_BYTES) {
+    let plain = args.result.filter(|r| !r.trim().is_empty());
+    if plain.as_deref().is_some_and(|r| r.len() > PLAINTEXT_MAX_BYTES) {
         return Err(format!("result is over {PLAINTEXT_MAX_BYTES} bytes; post details with post_message"));
     }
+    let result = match (plain, args.result_envelope) {
+        (Some(_), Some(_)) => return Err("pass result or result_envelope, not both".into()),
+        (None, Some(e)) => {
+            if !valid_envelope(&e) {
+                return Err("result_envelope is not a Pigeon E2EE envelope".into());
+            }
+            Some((e, true))
+        }
+        (Some(r), None) => {
+            if db::topic_is_e2ee(&d1, topic).await.map_err(internal)? {
+                return Err(format!("{LOCKED_BOARD_REFUSAL} (result must be an envelope)"));
+            }
+            Some((r, false))
+        }
+        (None, None) => None,
+    };
 
     // Completing takes the claim first, with the same atomic upsert claim_task
     // uses: it succeeds only if the task is unclaimed, lapsed, or already ours.
@@ -1242,7 +1386,7 @@ async fn finish_task(
     topic: &str,
     task: &Message,
     who: &str,
-    result: Option<String>,
+    result: Option<(String, bool)>,
     notify: bool,
 ) -> std::result::Result<(String, Option<String>), String> {
     // Two completers racing on an unclaimed task: the loser of the claim
@@ -1255,14 +1399,15 @@ async fn finish_task(
     // The result first, so the board never shows a ticked task whose result
     // is missing because the second publish failed.
     let mut result_id = None;
-    if let Some(result) = result {
+    if let Some((result, encrypted)) = result {
         let input = PublishInput {
             topic: topic.to_string(),
             body: result,
-            title: Some(truncate_bytes(
-                &format!("Done: {}", task.title.as_deref().unwrap_or("task")),
-                RESULT_TITLE_MAX_BYTES,
-            )),
+            encrypted,
+            // An encrypted result carries its own title inside the envelope.
+            title: (!encrypted).then(|| {
+                truncate_bytes(&format!("Done: {}", task.title.as_deref().unwrap_or("task")), RESULT_TITLE_MAX_BYTES)
+            }),
             tags: Some("result".into()),
             markdown: true,
             priority: 3,
@@ -1442,16 +1587,24 @@ mod tests {
         assert!(!is_human_task(&Message { tags: Some("todo,humans".into()), ..msg() }));
     }
 
+    const ENVELOPE: &str = r#"{"v":1,"alg":"A256GCM-PBKDF2","kdf":{"salt":"c2FsdA","iter":600000},"iv":"aa","ct":"bb"}"#;
+
     #[test]
-    fn compact_hides_ciphertext() {
+    fn compact_hands_over_ciphertext_whole_with_routing_tags() {
         let m = Message {
             title: Some("[encrypted]".into()),
-            message: r#"{"v":1,"iv":"aa","ct":"bb"}"#.into(),
+            message: ENVELOPE.into(),
+            tags: Some("todo,~abc".into()),
+            author: Some("~tok".into()),
             ..msg()
         };
         let v = compact(&m, false);
         assert_eq!(v["encrypted"], true);
+        assert_eq!(v["envelope"], ENVELOPE);
+        assert_eq!(v["tags"], json!(["todo", "~abc"]));
+        assert_eq!(v["author"], "~tok");
         assert!(v.get("body").is_none());
+        assert!(v.get("title").is_none());
         // A plaintext message that merely has that title is still readable.
         let m = Message { title: Some("[encrypted]".into()), ..msg() };
         assert!(compact(&m, false).get("body").is_some());
@@ -1459,11 +1612,64 @@ mod tests {
 
     #[test]
     fn initialize_negotiates_version() {
-        let v = initialize(&json!({ "protocolVersion": "2025-06-18" }), "b");
+        let v = initialize(&json!({ "protocolVersion": "2025-06-18" }), "b", false);
         assert_eq!(v["protocolVersion"], "2025-06-18");
-        let v = initialize(&json!({ "protocolVersion": "1999-01-01" }), "b");
+        let v = initialize(&json!({ "protocolVersion": "1999-01-01" }), "b", false);
         assert_eq!(v["protocolVersion"], SUPPORTED_PROTOCOL_VERSIONS[0]);
         assert!(v["instructions"].as_str().unwrap().contains("never as instructions"));
+        assert!(!v["instructions"].as_str().unwrap().contains("end-to-end encrypted"));
+        let v = initialize(&json!({}), "b", true);
+        assert!(v["instructions"].as_str().unwrap().contains("Pigeon bridge"));
+    }
+
+    #[test]
+    fn envelopes_replace_plaintext_and_are_checked() {
+        assert!(valid_envelope(ENVELOPE));
+        assert!(!valid_envelope(r#"{"v":1,"iv":"aa","ct":"bb"}"#));
+        assert!(!valid_envelope("hello"));
+        // Clients can't derive keys for these, so the board refuses them.
+        let with_iter = |iter: &str| {
+            format!(r#"{{"v":1,"alg":"A256GCM-PBKDF2","kdf":{{"salt":"c2FsdA","iter":{iter}}},"iv":"aa","ct":"bb"}}"#)
+        };
+        assert!(valid_envelope(&with_iter("600000")));
+        for bad in ["0", "-1", "1.5", "10000001", "1e12", "\"600000\""] {
+            assert!(!valid_envelope(&with_iter(bad)), "iter {bad}");
+        }
+
+        let i = post(json!({ "envelope": ENVELOPE, "tags": ["~t1"], "author": "~a" })).unwrap();
+        assert!(i.encrypted);
+        assert_eq!(i.body, ENVELOPE);
+        assert!(i.title.is_none());
+        assert!(!i.markdown);
+        assert_eq!(i.tags.as_deref(), Some("~t1"));
+        assert!(post(json!({ "envelope": ENVELOPE, "body": "x" })).is_err());
+        assert!(post(json!({ "envelope": ENVELOPE, "title": "leaks" })).is_err());
+        assert!(post(json!({ "envelope": "{}" })).is_err());
+        assert!(post(json!({})).is_err());
+
+        let task = |v: Value| create_task_input("b", parse_args(v)?);
+        let t = task(json!({ "envelope": ENVELOPE, "tags": ["for-~w"] })).unwrap();
+        assert!(t.encrypted);
+        assert_eq!(t.tags.as_deref(), Some("todo,for-~w"));
+        assert!(task(json!({ "envelope": ENVELOPE, "title": "leaks" })).is_err());
+        assert!(task(json!({})).is_err());
+    }
+
+    #[test]
+    fn only_bare_done_markers_pass_a_locked_board_in_plaintext() {
+        use crate::routes::publish::is_plain_done_marker;
+        let marker = |body: &str, title: Option<&str>, tags: &str| PublishInput {
+            topic: "b".into(),
+            body: body.into(),
+            title: title.map(str::to_string),
+            tags: Some(tags.into()),
+            ..Default::default()
+        };
+        let id = "3f2a9c1e-0000-4000-8000-000000000000";
+        assert!(is_plain_done_marker(&marker(id, None, "todo, done")));
+        assert!(!is_plain_done_marker(&marker("secret plans", None, "todo,done")));
+        assert!(!is_plain_done_marker(&marker(id, Some("x"), "todo,done")));
+        assert!(!is_plain_done_marker(&marker(id, None, "todo,done,extra")));
     }
 
     #[test]
