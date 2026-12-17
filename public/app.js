@@ -31,6 +31,9 @@ const state = {
   publishedIds: new Map(),
   // message id -> { opened, dismissed } polled from /:topic/push/engagement
   engagement: new Map(),
+  // { id, topic } of the message the composer is replying to, or null. The
+  // reply is sent with X-Reply-To so agents reading over MCP see the thread.
+  replyingTo: null,
 };
 
 // fetch() resolves for 4xx/5xx, so a bare `await fetch(...)` inside a try block
@@ -455,6 +458,19 @@ document.addEventListener('click', (e) => {
     case 'cancel-edit':
       cancelEdit();
       break;
+    case 'reply-msg': {
+      const id = target.getAttribute('data-msg-id');
+      if (id) replyToMessage(id);
+      break;
+    }
+    case 'cancel-reply':
+      cancelReply();
+      break;
+    case 'goto-parent': {
+      const id = target.getAttribute('data-msg-id');
+      if (id) goToParent(id);
+      break;
+    }
     case 'share-topic':
       shareActiveTopic();
       break;
@@ -933,11 +949,12 @@ async function connectTopic(topic) {
       let newEarly = 0;
       for (const msg of earlyMessages) {
         if (msg && msg.deleted && msg.id) {
+          if (msg.replaced_by) applyReplacement(topic, msg.id, msg.replaced_by);
           state.messages[topic] = state.messages[topic].filter(m => m.id !== msg.id);
           continue;
         }
         if (!state.messages[topic].some(m => m.id === msg.id)) {
-          state.messages[topic].unshift(msg);
+          insertByAge(topic, msg);
           newEarly++;
         }
       }
@@ -966,7 +983,7 @@ async function connectTopic(topic) {
           let recovered = 0;
           for (const msg of missed.reverse()) {
             if (!state.messages[topic].some(m => m.id === msg.id)) {
-              insertMessage(topic, msg);
+              insertByAge(topic, msg);
               recovered++;
             }
           }
@@ -1024,9 +1041,14 @@ async function connectTopic(topic) {
           return;
         }
         const before = state.messages[topic].length;
+        if (msg.replaced_by) applyReplacement(topic, msg.id, msg.replaced_by);
         state.messages[topic] = state.messages[topic].filter(m => m.id !== msg.id);
         forgetMessageOrder(msg.id);
         cacheTopicMessages(topic);
+        if (state.replyingTo && state.replyingTo.id === msg.id && !msg.replaced_by) {
+          cancelReply({ restoreFocus: false });
+          showToast('The message you were replying to was deleted.');
+        }
         // If the deleted message is currently being edited (locally or by
         // another client), bail out of edit mode so the inline compose form
         // doesn't get orphaned inside a slot that's about to disappear.
@@ -1123,6 +1145,9 @@ function selectTopic(topic) {
   // doesn't get stranded in a topic the user no longer has open.
   if (state.editing && state.editing.topic !== topic) {
     cancelEdit();
+  }
+  if (state.replyingTo && state.replyingTo.topic !== topic) {
+    cancelReply({ restoreFocus: false });
   }
   const changed = state.activeTopic !== topic;
   state.activeTopic = topic;
@@ -1398,6 +1423,7 @@ const PRIORITY_ICONS = {
 };
 const PRIORITY_NAMES = { 5: 'critical', 4: 'high', 3: 'normal', 2: 'low', 1: 'info' };
 const COPY_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>';
+const REPLY_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"></polyline><path d="M20 20v-7a4 4 0 0 0-4-4H4"></path></svg>';
 const EDIT_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"></path><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z"></path></svg>';
 const DELETE_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14H6L5 6m3 0V4h8v2m-6 5v6m4-6v6"></path></svg>';
 const CHECK_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>';
@@ -1539,6 +1565,19 @@ function insertMessage(topic, msg, replaced) {
   else list.unshift(msg);
 }
 
+// A message that turns up late (recovered from a history re-read) is not
+// necessarily the newest: put it where its age says. Timestamps are whole
+// seconds, so ties break by `seq`, the server's publish order.
+function insertByAge(topic, msg) {
+  const list = state.messages[topic];
+  const newer = (a, b) => (a.created_at !== b.created_at
+    ? a.created_at > b.created_at
+    : (a.seq || 0) > (b.seq || 0));
+  const at = list.findIndex(m => newer(msg, m));
+  if (at < 0) list.push(msg);
+  else list.splice(at, 0, msg);
+}
+
 // Follows an id forward through however many republishes have retired it, so a
 // control can be found again after several rapid edits.
 function currentIdFor(id) {
@@ -1557,6 +1596,35 @@ function isRepublish(id) {
 
 function forgetMessageOrder(id) {
   messageOrder.delete(id);
+}
+
+// An edit (X-Replaces) gives a message a new id, and the server moves its
+// replies and done markers to that id in the same transaction. The delete
+// event names the replacement, so mirror the re-key in local state: threads
+// and ticks then survive an edit made by another tab or an agent without a
+// history re-read. The copy also takes over the original's place in the list.
+function applyReplacement(topic, oldId, newId) {
+  if (!oldId || !newId || oldId === newId) return;
+  const list = state.messages[topic] || [];
+  const old = list.find(m => m.id === oldId);
+  // This client's own edit has already placed the copy (matchRepublish).
+  if (old && !messageOrder.has(newId)) {
+    inheritPosition(oldId, newId, orderKey(old));
+    // Sort keys are whole seconds and tie often; array position breaks ties
+    // (see insertMessage), so move the copy into the original's slot too.
+    const from = list.findIndex(m => m.id === newId);
+    if (from >= 0) {
+      const [copy] = list.splice(from, 1);
+      list.splice(list.indexOf(old), 0, copy);
+    }
+  }
+  for (const m of list) {
+    if (m.reply_to === oldId) m.reply_to = newId;
+    if (isTodoMarker(m) && (m.message || '').trim() === oldId) m.message = newId;
+  }
+  if (state.replyingTo && state.replyingTo.id === oldId) {
+    state.replyingTo = { id: newId, topic: state.replyingTo.topic };
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1784,12 +1852,19 @@ function buildCard(msg, ctx) {
   }
 
   const messageLabel = titleText || 'message';
+  // Threads are plaintext metadata the server reads; an encrypted topic keeps
+  // its structure as private as its content, so it offers no reply.
+  if (!isE2eeTopic(msg.topic)) {
+    right.appendChild(iconButton('reply-btn', REPLY_ICON, `Reply to message: ${messageLabel}`, 'reply-msg', msg.id));
+  }
   right.appendChild(iconButton('edit-btn', EDIT_ICON, `Edit message: ${messageLabel}`, 'edit-msg', msg.id));
   right.appendChild(iconButton('copy-btn', COPY_ICON, `Copy message: ${messageLabel}`, 'copy-msg', msg.id));
   right.appendChild(iconButton('edit-btn delete-btn', DELETE_ICON, `Delete message: ${messageLabel}`, 'delete-msg', msg.id));
 
   header.append(left, right);
   card.appendChild(header);
+
+  if (msg.reply_to) card.appendChild(buildReplyRef(msg, ctx));
 
   const body = document.createElement('div');
   body.className = 'msg-body' + (ctx.isDone ? ' todo-done' : '');
@@ -1862,7 +1937,7 @@ function cardSignature(msg, ctx) {
   return JSON.stringify([
     msg.title, msg.message, msg.tags, msg.priority, msg.image, msg.imageAlt,
     !!msg.markdown, !!msg._locked, ctx.isTodo, ctx.isDone, ctx.editingThis,
-    state.publishedIds.has(msg.id),
+    state.publishedIds.has(msg.id), msg.author, msg.reply_to, ctx.parentLabel,
   ]);
 }
 
@@ -2004,6 +2079,7 @@ function renderMessages() {
 
   const allMsgs = state.messages[topic] || [];
   const { doneIds } = getDoneTodoIds(allMsgs);
+  const byId = new Map(allMsgs.map(m => [m.id, m]));
   if (clearCompletedBtn) clearCompletedBtn.hidden = doneIds.size === 0;
 
   // Newest first, except that an edited message keeps the position of the one
@@ -2035,6 +2111,8 @@ function renderMessages() {
       isTodo,
       isDone: isTodo && doneIds.has(msg.id),
       editingThis: !!(state.editing && state.editing.id === msg.id),
+      // '' when the parent isn't loaded (deleted, or older than the history).
+      parentLabel: msg.reply_to ? (byId.has(msg.reply_to) ? replyLabel(byId.get(msg.reply_to)) : '') : null,
     };
     visible.add(msg.id);
     desired.push(getCard(msg, ctx));
@@ -2401,6 +2479,9 @@ function editMessage(id) {
   const msg = msgs.find(m => m.id === id);
   if (!msg) return;
 
+  // Editing and replying both drive the one composer; an edit keeps the
+  // message's own thread, so a pending reply is dropped rather than applied.
+  if (state.replyingTo) cancelReply({ restoreFocus: false });
   state.editing = { id: msg.id, topic: msg.topic };
   composeTitle.value = msg.title || '';
   if (composeTags) composeTags.value = msg.tags || '';
@@ -2446,7 +2527,86 @@ function cancelEdit() {
   // Return focus to the control that opened the editor.
   if (wasEditing) {
     const card = messageEls.get(wasEditing);
-    const btn = card && card.querySelector('.edit-btn');
+    const btn = card && card.querySelector('[data-action="edit-msg"]');
+    if (btn) btn.focus();
+  }
+}
+
+// A short, plain-text name for a message, for "in reply to" lines and the
+// reply banner: who wrote it and its title, or the start of its body.
+function replyLabel(msg) {
+  let text = msg.title || '';
+  if (!text && !msg._locked) {
+    text = String(msg.message == null ? '' : msg.message)
+      .replace(/[#*_`>~|[\]]/g, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+  if (text.length > 60) text = text.slice(0, 59).trimEnd() + '…';
+  if (!text) text = 'a message';
+  return msg.author ? `${msg.author}: ${text}` : text;
+}
+
+// The "in reply to" line on a reply. It jumps to the parent when the parent is
+// loaded; otherwise (deleted, or older than the loaded history) it just says so.
+function buildReplyRef(msg, ctx) {
+  if (!ctx.parentLabel) {
+    const span = document.createElement('div');
+    span.className = 'msg-reply-ref is-missing';
+    span.textContent = '↩ In reply to an earlier message';
+    return span;
+  }
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'msg-reply-ref';
+  btn.dataset.action = 'goto-parent';
+  btn.dataset.msgId = msg.id;
+  btn.textContent = `↩ In reply to ${ctx.parentLabel}`;
+  btn.setAttribute('aria-label', `In reply to ${ctx.parentLabel}. Show that message.`);
+  return btn;
+}
+
+function goToParent(replyId) {
+  const topic = state.activeTopic;
+  const reply = (state.messages[topic] || []).find(m => m.id === replyId);
+  if (!reply || !reply.reply_to) return;
+  const parentId = currentIdFor(reply.reply_to);
+  const card = messagesList.querySelector(`.message-card[data-msg-id="${cssValue(parentId)}"]`);
+  if (!card || card.hidden) {
+    showToast('That message is hidden by the current tag filter.');
+    return;
+  }
+  card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  card.tabIndex = -1;
+  card.focus({ preventScroll: true });
+  card.classList.remove('is-highlighted');
+  // Restart the animation if the same parent is shown twice in a row.
+  void card.offsetWidth;
+  card.classList.add('is-highlighted');
+  setTimeout(() => card.classList.remove('is-highlighted'), 1600);
+}
+
+function replyToMessage(id) {
+  const topic = state.activeTopic;
+  const msg = (state.messages[topic] || []).find(m => m.id === id);
+  if (!msg || isE2eeTopic(topic)) return;
+  if (state.editing) cancelEdit();
+  state.replyingTo = { id: msg.id, topic };
+  const label = replyLabel(msg);
+  if (composeReplyLabel) composeReplyLabel.textContent = `Replying to ${label}`;
+  if (composeReplyBanner) composeReplyBanner.hidden = false;
+  if (composeEl) composeEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  focusEditor();
+  announce(`Replying to ${label}. Press Escape to cancel.`);
+}
+
+function cancelReply({ restoreFocus = true } = {}) {
+  const was = state.replyingTo;
+  state.replyingTo = null;
+  if (composeReplyBanner) composeReplyBanner.hidden = true;
+  if (restoreFocus && was) {
+    const card = messageEls.get(currentIdFor(was.id));
+    const btn = card && card.querySelector('[data-action="reply-msg"]');
     if (btn) btn.focus();
   }
 }
@@ -2457,6 +2617,8 @@ const composeTags = document.getElementById('compose-tags');
 const composePriority = document.getElementById('compose-priority');
 const sendBtn = document.getElementById('send-btn');
 const composeEditBanner = document.getElementById('compose-edit-banner');
+const composeReplyBanner = document.getElementById('compose-reply-banner');
+const composeReplyLabel = document.getElementById('compose-reply-label');
 const composeEl = document.querySelector('.compose');
 // Original parent of `.compose`, captured at startup so we can return the
 // form home after it gets transplanted into an inline edit slot.
@@ -2495,6 +2657,11 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && state.editing) {
     e.preventDefault();
     cancelEdit();
+    return;
+  }
+  if (e.key === 'Escape' && state.replyingTo) {
+    e.preventDefault();
+    cancelReply();
     return;
   }
   if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
@@ -2541,6 +2708,8 @@ async function sendMessage() {
   const priority = composePriority ? composePriority.value : '3';
 
   const editing = state.editing;
+  const replyingTo = !editing && state.replyingTo && state.replyingTo.topic === topic
+    && !isE2eeTopic(topic) ? state.replyingTo : null;
   // Saving an edit republishes the message under a new id; read the position it
   // holds now, before the delete below retires it, so the saved copy stays put
   // in the list rather than jumping to the top.
@@ -2589,6 +2758,7 @@ async function sendMessage() {
       headers['X-Markdown'] = '1';
       headers['X-Priority'] = priority;
       if (replaceOnServer) headers['X-Replaces'] = editing.id;
+      if (replyingTo) headers['X-Reply-To'] = currentIdFor(replyingTo.id);
       const res = await apiFetch(`/${topic}`, {
         method: 'POST',
         headers,
@@ -2607,7 +2777,11 @@ async function sendMessage() {
       // The pending DELETE will remove the card moments later via the WS event.
       renderMessages();
     }
-    announce(editing ? 'Message saved' : 'Message sent');
+    if (replyingTo) {
+      state.replyingTo = null;
+      if (composeReplyBanner) composeReplyBanner.hidden = true;
+    }
+    announce(editing ? 'Message saved' : (replyingTo ? 'Reply sent' : 'Message sent'));
     if (publishedId) {
       state.publishedIds.set(publishedId, topic);
       renderMessages();

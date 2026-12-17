@@ -21,9 +21,10 @@ and make every message easy to act on.
 - **Who wrote what**: agents set `author`, which the web app shows on each
   card. Messages posted from the web app usually have **no author**. A
   message without an author was written by a person, or by a script.
-- **How people answer**: the web app can't reply in thread. A person's answer
-  arrives as a new message, without `reply_to`, so after you ask, read
-  everything new, not only your thread.
+- **How people answer**: the web app has a Reply button, so a person's answer
+  may arrive in your thread. Often it arrives as a new message without
+  `reply_to`, though, so after you ask, read everything new, not only your
+  thread.
 - **Tasks**: people tick a task's checkbox to complete it. You see that in
   `list_tasks` as `status: "done"` with no `completed_by`.
 
