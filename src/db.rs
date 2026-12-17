@@ -388,6 +388,7 @@ pub async fn list_tasks(
     now: i64,
     after: i64,
     limit: u32,
+    tag: Option<&str>,
 ) -> Result<(Vec<Task>, bool)> {
     let status_filter = match status {
         TaskStatus::Open => "AND done = 0 AND claimed_by IS NULL",
@@ -415,6 +416,7 @@ pub async fn list_tasks(
              LEFT JOIN task_claims c
                     ON c.topic = m.topic AND c.task_id = m.id AND c.expires_at > ?2
              WHERE m.topic = ?1 AND m.seq > ?3 AND {mt} AND NOT {md}
+               AND (?5 IS NULL OR instr(',' || COALESCE(m.tags, '') || ',', ',' || ?5 || ',') > 0)
          )
          SELECT * FROM tasks WHERE 1 = 1 {status_filter}
          ORDER BY seq ASC LIMIT ?4",
@@ -431,6 +433,7 @@ pub async fn list_tasks(
             JsValue::from(now as f64),
             JsValue::from(after as f64),
             JsValue::from((limit + 1) as f64),
+            tag.map_or(JsValue::NULL, JsValue::from_str),
         ])?
         .all()
         .await?;

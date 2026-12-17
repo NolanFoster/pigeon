@@ -411,7 +411,9 @@ test('board guides: get_guide tool, MCP prompts, and installable SKILL.md files'
   expect(humans.guide).toContain('Should you notify?');
 
   const prompts = await rpc(request, baseURL, topic, 'prompts/list', {});
-  expect(prompts.result.prompts.map((p) => p.name)).toEqual(['message_board', 'talk_to_humans']);
+  expect(prompts.result.prompts.map((p) => p.name)).toEqual(['message_board', 'talk_to_humans', 'coordinate_board']);
+  const lead = await ok(request, baseURL, topic, 'get_guide', { name: 'coordinator' });
+  expect(lead.guide).toMatch(/^# Coordinating a Pigeon board/);
   const prompt = await rpc(request, baseURL, topic, 'prompts/get', { name: 'talk_to_humans' });
   const text = prompt.result.messages[0].content.text;
   expect(text).toContain(`Pigeon board \`${topic}\``);
@@ -419,7 +421,7 @@ test('board guides: get_guide tool, MCP prompts, and installable SKILL.md files'
   const missing = await rpc(request, baseURL, topic, 'prompts/get', { name: 'nope' });
   expect(missing.error.code).toBe(-32602);
 
-  for (const name of ['pigeon-message-board', 'pigeon-human-communication']) {
+  for (const name of ['pigeon-message-board', 'pigeon-human-communication', 'pigeon-coordinator']) {
     const res = await request.get(`${baseURL}/skills/${name}/SKILL.md`);
     expect(res.status()).toBe(200);
     expect(res.headers()['content-type']).toContain('text/markdown');
@@ -450,4 +452,16 @@ test('tasks tagged human can only be ticked by a person', async ({ page, request
     const r = await ok(request, baseURL, topic, 'list_tasks', { status: 'done' });
     return r.tasks.map((t) => [t.id, t.completed_by ?? null]);
   }).toEqual([[id, null]]);
+});
+
+test('list_tasks filters by tag, so a worker can find work assigned to it', async ({ request, baseURL }) => {
+  const topic = board('assign');
+  const { id: mine } = await ok(request, baseURL, topic, 'create_task', { title: 'For w1', tags: ['for-w1'], author: 'coordinator' });
+  await ok(request, baseURL, topic, 'create_task', { title: 'For w2', tags: ['for-w2'], author: 'coordinator' });
+  await ok(request, baseURL, topic, 'create_task', { title: 'Pool', author: 'coordinator' });
+  const assigned = await ok(request, baseURL, topic, 'list_tasks', { tag: 'for-w1' });
+  expect(assigned.tasks.map((t) => t.id)).toEqual([mine]);
+  expect((await ok(request, baseURL, topic, 'list_tasks', {})).tasks).toHaveLength(3);
+  const bad = await call(request, baseURL, topic, 'list_tasks', { tag: 'a,b' });
+  expect(bad.isError).toBe(true);
 });

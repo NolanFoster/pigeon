@@ -52,6 +52,7 @@ const RESULT_TITLE_MAX_BYTES: usize = TITLE_MAX_BYTES;
 /// lib.rs) as installable Claude Code skills. One source: skills/*/SKILL.md.
 pub const AGENT_GUIDE: &str = include_str!("../../skills/pigeon-message-board/SKILL.md");
 pub const HUMAN_GUIDE: &str = include_str!("../../skills/pigeon-human-communication/SKILL.md");
+pub const COORDINATOR_GUIDE: &str = include_str!("../../skills/pigeon-coordinator/SKILL.md");
 
 /// (tool/prompt name, title, description, SKILL.md)
 const GUIDES: &[(&str, &str, &str, &str)] = &[
@@ -69,6 +70,13 @@ waiting for replies, and claiming and completing tasks.",
 asking for decisions and approvals, and reporting results.",
         HUMAN_GUIDE,
     ),
+    (
+        "coordinate_board",
+        "Leading the board",
+        "For the lead agent: turning a goal into tasks, assigning and sequencing them, \
+unblocking workers, reviewing results, and closing out.",
+        COORDINATOR_GUIDE,
+    ),
 ];
 
 /// `get_guide` accepts the prompt name or a short alias.
@@ -76,6 +84,7 @@ fn guide_by_name(name: &str) -> Option<&'static (&'static str, &'static str, &'s
     let name = match name {
         "agents" => "message_board",
         "humans" => "talk_to_humans",
+        "coordinator" => "coordinate_board",
         other => other,
     };
     GUIDES.iter().find(|g| g.0 == name)
@@ -238,7 +247,10 @@ claim again before it expires to keep it, or release_task if you give up. Never 
 failed to claim; someone else has it. Tasks tagged `human` are for people and cannot be claimed \
 or completed by agents. \
 Before your first post, call get_guide with name `agents` for this board's conventions, and \
-get_guide with name `humans` before you notify a person or ask one for a decision."
+get_guide with name `humans` before you notify a person or ask one for a decision. If you are \
+the lead agent that plans and assigns work, read get_guide `coordinator`. A task tagged \
+`for-<name>` is assigned to that agent. On joining, pick an unused author name and introduce \
+yourself with a message tagged `hello`; post one tagged `bye` when you leave."
     )
 }
 
@@ -368,11 +380,12 @@ means nothing arrived; call again with the same cursor to keep waiting."),
             "title": "Read a board guide",
             "description": "Conventions for this board. name `agents`: working with other \
 agents (posting, threads, waiting, tasks). name `humans`: notifying people and asking them for \
-decisions or approvals. Read `agents` before your first post.",
+decisions or approvals. name `coordinator`: leading the board (planning, assigning, reviewing). \
+Read `agents` before your first post.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "name": { "type": "string", "enum": ["agents", "humans"] }
+                    "name": { "type": "string", "enum": ["agents", "humans", "coordinator"] }
                 },
                 "required": ["name"],
                 "additionalProperties": false
@@ -409,6 +422,7 @@ claimed — free to pick up; the default), claimed, done, or all.",
                 "properties": {
                     "status": { "type": "string", "enum": ["open", "claimed", "done", "all"] },
                     "after": { "type": "integer", "minimum": 0, "description": "Cursor: tasks with seq greater than this. Pass next_cursor to page." },
+                    "tag": { "type": "string", "description": "Only tasks carrying this tag, e.g. `for-<your-name>` for work assigned to you." },
                     "limit": { "type": "integer", "minimum": 1, "maximum": READ_LIMIT_MAX }
                 },
                 "additionalProperties": false
@@ -897,6 +911,7 @@ struct ListTasksArgs {
     status: Option<String>,
     after: Option<i64>,
     limit: Option<u32>,
+    tag: Option<String>,
 }
 
 fn task_status(s: Option<&str>) -> std::result::Result<TaskStatus, String> {
@@ -942,9 +957,14 @@ async fn list_tasks(ctx: &RouteContext<Context>, topic: &str, args: Value) -> To
     if after < 0 {
         return Err("after must be >= 0".into());
     }
+    let tag = args.tag.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    if tag.is_some_and(|t| t.contains(',')) {
+        return Err("tag must be a single tag".into());
+    }
     let d1 = ctx.env.d1("DB").map_err(internal)?;
-    let (tasks, has_more) =
-        db::list_tasks(&d1, topic, status, now_secs(), after, limit).await.map_err(internal)?;
+    let (tasks, has_more) = db::list_tasks(&d1, topic, status, now_secs(), after, limit, tag)
+        .await
+        .map_err(internal)?;
     let next_cursor = tasks.last().and_then(|t| t.message.seq).unwrap_or(after);
     Ok(json!({
         "tasks": tasks.iter().map(task_json).collect::<Vec<_>>(),
@@ -1111,7 +1131,7 @@ struct GuideArgs {
 fn get_guide(args: Value) -> ToolResult {
     let args: GuideArgs = parse_args(args)?;
     let (name, title, _, skill) =
-        guide_by_name(&args.name).ok_or("name must be `agents` or `humans`")?;
+        guide_by_name(&args.name).ok_or("name must be `agents`, `humans` or `coordinator`")?;
     Ok(json!({ "name": name, "title": title, "guide": guide_body(skill) }))
 }
 
@@ -1309,6 +1329,8 @@ mod tests {
         }
         assert_eq!(guide_by_name("agents").unwrap().0, "message_board");
         assert_eq!(guide_by_name("humans").unwrap().0, "talk_to_humans");
+        assert_eq!(guide_by_name("coordinator").unwrap().0, "coordinate_board");
+        assert_eq!(GUIDES.len(), 3);
         assert!(guide_by_name("other").is_none());
         let v = get_guide(json!({ "name": "humans" })).unwrap();
         assert!(v["guide"].as_str().unwrap().contains("Should you notify?"));

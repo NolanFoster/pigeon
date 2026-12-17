@@ -118,6 +118,9 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         "/skills/pigeon-human-communication/SKILL.md" => {
             return serve_static(routes::mcp::HUMAN_GUIDE, "text/markdown; charset=utf-8")
         }
+        "/skills/pigeon-coordinator/SKILL.md" => {
+            return serve_static(routes::mcp::COORDINATOR_GUIDE, "text/markdown; charset=utf-8")
+        }
         "/vendor/marked.min.js" => return serve_static(MARKED_JS, "application/javascript; charset=utf-8"),
         "/vendor/purify.min.js" => return serve_static(DOMPURIFY_JS, "application/javascript; charset=utf-8"),
         "/vendor/Sortable.min.js" => return serve_static(SORTABLE_JS, "application/javascript; charset=utf-8"),
