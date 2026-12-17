@@ -17,3 +17,22 @@ cargo install worker-build --version 0.8.1 --locked
 
 # Build the worker
 worker-build --release
+
+# Apply pending D1 migrations before a production deploy goes live. Workers
+# Builds runs this script inside `wrangler deploy` (wrangler.toml [build]), so
+# a migration that fails here stops the deploy instead of shipping code that
+# expects columns the database does not have (#57 shipped 0004 without it, and
+# every publish 500'd for ten weeks).
+#
+# Production builds only: preview branches (`wrangler versions upload`) and
+# local `wrangler dev` must not touch the live database. WORKERS_CI and
+# WORKERS_CI_BRANCH are injected by Workers Builds.
+if [ "${WORKERS_CI:-}" = "1" ] && [ "${WORKERS_CI_BRANCH:-}" = "main" ]; then
+  echo "Applying D1 migrations to pigeon-db (production)"
+  if ! npx wrangler d1 migrations apply DB --remote; then
+    echo "error: D1 migrations failed. If this is a permission error, add" >&2
+    echo "  Account > D1 > Edit to the Workers Builds API token" >&2
+    echo "  (dash > My Profile > API Tokens), then retry this build." >&2
+    exit 1
+  fi
+fi

@@ -300,6 +300,11 @@ Each message card has an edit (pencil) button. Editing pre-fills the compose box
    npx wrangler d1 migrations apply DB --remote
    ```
 
+   After that, production builds on Workers Builds apply new migrations on
+   their own (`build.sh`, on the `main` branch only), before the new code goes
+   live. Give the Workers Builds API token **Account > D1 > Edit** (My Profile >
+   API Tokens) or those builds fail.
+
 4. **Generate VAPID keys:**
 
    ```bash
