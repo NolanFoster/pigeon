@@ -39,13 +39,7 @@ const state = {
 async function apiFetch(url, opts) {
   const res = await fetch(url, opts);
   if (!res.ok) {
-    // Carry the server's reason: a bare status cannot be told apart from
-    // the toast alone (e.g. which push-endpoint check a subscribe failed).
-    const detail = (await res.text().catch(() => '')).trim().slice(0, 200);
-    const err = new Error(`${(opts && opts.method) || 'GET'} ${url} failed with HTTP ${res.status}${detail ? `: ${detail}` : ''}`);
-    err.status = res.status;
-    err.detail = detail;
-    throw err;
+    throw new Error(`${(opts && opts.method) || 'GET'} ${url} failed with HTTP ${res.status}`);
   }
   return res;
 }
@@ -2826,7 +2820,7 @@ async function registerPushForTopic(topic, subscription) {
   // A registration racing a disable would silently re-arm notifications.
   if (!pushPrefEnabled()) return;
   try {
-    await apiFetch(`/${topic}/push/subscribe`, {
+    const res = await fetch(`/${topic}/push/subscribe`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -2837,6 +2831,13 @@ async function registerPushForTopic(topic, subscription) {
         },
       }),
     });
+    if (!res.ok) {
+      // Carry the server's reason into the toast: which push-endpoint check
+      // failed cannot be told apart from the status alone.
+      const err = new Error(`POST /${topic}/push/subscribe failed with HTTP ${res.status}`);
+      err.detail = (await res.text().catch(() => '')).trim().slice(0, 200);
+      throw err;
+    }
     rememberPushRegistration(topic, subscription.endpoint);
     dropPendingUnsub({ topic, endpoint: subscription.endpoint });
   } catch (err) {
