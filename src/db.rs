@@ -8,12 +8,37 @@ use crate::models::{EngagementMessage, Message, PushReceipt, PushSubscriptionRec
 // without a second round-trip.
 const REPLAY_MAX: usize = 500;
 
-pub async fn insert_message(db: &D1Database, msg: &Message) -> Result<()> {
-    let stmt = db.prepare(
-        "INSERT INTO messages (id, topic, title, message, priority, tags, click, image, markdown, language, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+// Every message SELECT reads the same columns, so MessageRow has one shape.
+const MESSAGE_COLUMNS: &str = "id, topic, title, message, priority, tags, click, image, markdown, \
+     language, seq, author, reply_to, created_at";
+
+/// Insert a message and return the per-topic `seq` it was given.
+///
+/// The counter bump and the insert run as one D1 batch, which D1 executes as a
+/// single transaction on its single writer. That is what makes `seq` a safe
+/// cursor: a message with a higher seq can never become visible before one
+/// with a lower seq, so a reader that has seen seq N has seen everything <= N.
+/// (Allocating the number in one statement and inserting in another would let
+/// two concurrent publishers commit out of order.)
+///
+/// With `replaces`, the same transaction also performs an edit: it deletes the
+/// replaced message and moves what hangs off it to the new id — an agent's
+/// claim, the replies threaded under it, and its completion markers (whose
+/// body is the task id). See `PublishInput::replaces`.
+pub async fn insert_message(db: &D1Database, msg: &Message, replaces: Option<&str>) -> Result<i64> {
+    let bump = db
+        .prepare(
+            "INSERT INTO topic_seq (topic, last_seq) VALUES (?1, 1)
+             ON CONFLICT(topic) DO UPDATE SET last_seq = last_seq + 1",
+        )
+        .bind(&[JsValue::from_str(&msg.topic)])?;
+    let insert = db.prepare(
+        "INSERT INTO messages (id, topic, title, message, priority, tags, click, image, markdown, language, author, reply_to, created_at, seq)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                 (SELECT last_seq FROM topic_seq WHERE topic = ?2))
+         RETURNING seq",
     );
-    stmt.bind(&[
+    let insert = insert.bind(&[
         JsValue::from_str(&msg.id),
         JsValue::from_str(&msg.topic),
         msg.title.as_deref().map_or(JsValue::NULL, JsValue::from_str),
@@ -24,11 +49,114 @@ pub async fn insert_message(db: &D1Database, msg: &Message) -> Result<()> {
         msg.image.as_deref().map_or(JsValue::NULL, JsValue::from_str),
         JsValue::from(if msg.markdown { 1.0 } else { 0.0 }),
         msg.language.as_deref().map_or(JsValue::NULL, JsValue::from_str),
+        msg.author.as_deref().map_or(JsValue::NULL, JsValue::from_str),
+        msg.reply_to.as_deref().map_or(JsValue::NULL, JsValue::from_str),
         JsValue::from(msg.created_at as f64),
-    ])?
-    .run()
-    .await?;
-    Ok(())
+    ])?;
+    let mut statements = vec![bump, insert];
+    if let Some(old) = replaces {
+        let binds = [JsValue::from_str(&msg.topic), JsValue::from_str(old), JsValue::from_str(&msg.id)];
+        statements.push(
+            db.prepare("DELETE FROM messages WHERE topic = ?1 AND id = ?2").bind(&binds[..2])?,
+        );
+        statements.push(
+            db.prepare("UPDATE task_claims SET task_id = ?3 WHERE topic = ?1 AND task_id = ?2")
+                .bind(&binds)?,
+        );
+        statements.push(
+            db.prepare("UPDATE messages SET reply_to = ?3 WHERE topic = ?1 AND reply_to = ?2")
+                .bind(&binds)?,
+        );
+        statements.push(
+            db.prepare(&format!(
+                "UPDATE messages SET message = ?3
+                 WHERE topic = ?1 AND id != ?3 AND {} AND {} AND {} = ?2",
+                has_tag("messages", "todo"),
+                has_tag("messages", "done"),
+                marker_ref("messages"),
+            ))
+            .bind(&binds)?,
+        );
+    }
+    let results = db.batch(statements).await?;
+    #[derive(serde::Deserialize)]
+    struct SeqRow {
+        seq: i64,
+    }
+    let seq = results
+        .get(1)
+        .map(|r| r.results::<SeqRow>())
+        .transpose()?
+        .and_then(|rows| rows.into_iter().next())
+        .map(|r| r.seq)
+        .ok_or_else(|| Error::RustError("insert returned no seq".into()))?;
+    Ok(seq)
+}
+
+/// Filters for `get_messages_by_seq`. `tag` matches one entry of the
+/// comma-separated `tags` column exactly; `thread` matches the root message
+/// itself and every message whose `reply_to` is that root.
+#[derive(Debug, Default, Clone)]
+pub struct SeqQuery {
+    /// Forward cursor: return messages with `seq > after`. `None` means "the
+    /// newest `limit`", still returned in ascending order.
+    pub after: Option<i64>,
+    pub limit: u32,
+    pub tag: Option<String>,
+    pub thread: Option<String>,
+}
+
+/// Page a topic by `seq`. Returns `(messages ascending by seq, has_more)`.
+pub async fn get_messages_by_seq(
+    db: &D1Database,
+    topic: &str,
+    q: &SeqQuery,
+) -> Result<(Vec<Message>, bool)> {
+    let limit = q.limit.clamp(1, 500) as usize;
+    // ?2 tag, ?3 thread: NULL disables the filter. instr() rather than LIKE so
+    // a tag containing % or _ is matched literally. Tags are stored normalized
+    // (models::normalize_tags, migration 0008), so no per-row trimming.
+    let filters = "topic = ?1 AND seq IS NOT NULL
+         AND (?2 IS NULL OR instr(',' || COALESCE(tags, '') || ',', ',' || ?2 || ',') > 0)
+         AND (?3 IS NULL OR id = ?3 OR reply_to = ?3)";
+    let tag = q.tag.as_deref().map_or(JsValue::NULL, JsValue::from_str);
+    let thread = q.thread.as_deref().map_or(JsValue::NULL, JsValue::from_str);
+    let fetch = JsValue::from((limit + 1) as f64);
+    let (sql, binds) = match q.after {
+        Some(after) => (
+            format!(
+                "SELECT {MESSAGE_COLUMNS} FROM messages WHERE {filters} AND seq > ?4
+                 ORDER BY seq ASC LIMIT ?5"
+            ),
+            vec![JsValue::from_str(topic), tag, thread, JsValue::from(after as f64), fetch],
+        ),
+        None => (
+            format!(
+                "SELECT {MESSAGE_COLUMNS} FROM messages WHERE {filters}
+                 ORDER BY seq DESC LIMIT ?4"
+            ),
+            vec![JsValue::from_str(topic), tag, thread, fetch],
+        ),
+    };
+    let result = db.prepare(&sql).bind(&binds)?.all().await?;
+    let rows: Vec<MessageRow> = result.results()?;
+    let has_more = rows.len() > limit;
+    let mut messages: Vec<Message> = rows.into_iter().take(limit).map(|r| r.into()).collect();
+    if q.after.is_none() {
+        messages.reverse();
+    }
+    Ok((messages, has_more))
+}
+
+/// The highest seq the topic has handed out, or 0 for a topic with no
+/// messages. A `wait` that starts from "now" uses this as its cursor.
+pub async fn latest_seq(db: &D1Database, topic: &str) -> Result<i64> {
+    let stmt = db.prepare("SELECT last_seq FROM topic_seq WHERE topic = ?1");
+    let v = stmt
+        .bind(&[JsValue::from_str(topic)])?
+        .first::<i64>(Some("last_seq"))
+        .await?;
+    Ok(v.unwrap_or(0))
 }
 
 /// Fetch messages for a topic since `since`, bounded to the newest 500 when
@@ -49,10 +177,10 @@ pub async fn get_messages_since(
         // "all": newest 500. Query newest-first (insertion order breaks ties in
         // the second-granularity created_at), keep the newest, reverse to
         // ascending for the client.
-        let stmt = db.prepare(
-            "SELECT id, topic, title, message, priority, tags, click, image, markdown, language, created_at
-             FROM messages WHERE topic = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 501",
-        );
+        let stmt = db.prepare(&format!(
+            "SELECT {MESSAGE_COLUMNS}
+             FROM messages WHERE topic = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 501"
+        ));
         let result = stmt.bind(&[JsValue::from_str(topic)])?.all().await?;
         let rows: Vec<MessageRow> = result.results()?;
         let truncated = rows.len() > REPLAY_MAX;
@@ -66,10 +194,10 @@ pub async fn get_messages_since(
     } else {
         // Forward from the cursor, stop at the cap so a cursor-holding client
         // never skips.
-        let stmt = db.prepare(
-            "SELECT id, topic, title, message, priority, tags, click, image, markdown, language, created_at
-             FROM messages WHERE topic = ?1 AND created_at > ?2 ORDER BY created_at ASC, rowid ASC LIMIT 501",
-        );
+        let stmt = db.prepare(&format!(
+            "SELECT {MESSAGE_COLUMNS}
+             FROM messages WHERE topic = ?1 AND created_at > ?2 ORDER BY created_at ASC, rowid ASC LIMIT 501"
+        ));
         let result = stmt
             .bind(&[JsValue::from_str(topic), JsValue::from(since as f64)])?
             .all()
@@ -85,15 +213,243 @@ pub async fn get_messages_since(
     }
 }
 
+// SQL fragment: true when the normalized `tags` column of `alias` contains
+// `tag` exactly. `tag` is always a constant from this file, never input.
+fn has_tag(alias: &str, tag: &str) -> String {
+    format!("instr(',' || COALESCE({alias}.tags, '') || ',', ',{tag},') > 0")
+}
+
+// The id a completion marker points at: its body, trimmed of the whitespace
+// JavaScript's String.trim() strips (the UI reads markers that way).
+fn marker_ref(alias: &str) -> String {
+    format!("trim({alias}.message, ' ' || char(9, 10, 13))")
+}
+
+/// Drop lapsed claims on a topic. They are already ignored everywhere; this
+/// only keeps claims on deleted tasks from accumulating.
+pub async fn prune_expired_claims(db: &D1Database, topic: &str, now: i64) -> Result<()> {
+    db.prepare("DELETE FROM task_claims WHERE topic = ?1 AND expires_at <= ?2")
+        .bind(&[JsValue::from_str(topic), JsValue::from(now as f64)])?
+        .run()
+        .await?;
+    Ok(())
+}
+
+/// The active claim on a task, if any: `(claimed_by, expires_at)`.
+pub async fn get_active_claim(
+    db: &D1Database,
+    topic: &str,
+    task_id: &str,
+    now: i64,
+) -> Result<Option<(String, i64)>> {
+    #[derive(serde::Deserialize)]
+    struct Row {
+        claimed_by: String,
+        expires_at: i64,
+    }
+    let row = db
+        .prepare(
+            "SELECT claimed_by, expires_at FROM task_claims
+             WHERE topic = ?1 AND task_id = ?2 AND expires_at > ?3",
+        )
+        .bind(&[
+            JsValue::from_str(topic),
+            JsValue::from_str(task_id),
+            JsValue::from(now as f64),
+        ])?
+        .first::<Row>(None)
+        .await?;
+    Ok(row.map(|r| (r.claimed_by, r.expires_at)))
+}
+
+/// Take or renew the claim on a task. One conditional upsert: it writes only
+/// when there is no claim, the claim has lapsed, or `who` already holds it
+/// (a renewal). Returns false when someone else holds an unexpired claim —
+/// the loser of a race sees no row come back.
+pub async fn try_claim_task(
+    db: &D1Database,
+    topic: &str,
+    task_id: &str,
+    who: &str,
+    now: i64,
+    expires_at: i64,
+) -> Result<bool> {
+    let result = db
+        .prepare(
+            "INSERT INTO task_claims (topic, task_id, claimed_by, claimed_at, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(topic, task_id) DO UPDATE SET
+                 claimed_by = excluded.claimed_by,
+                 claimed_at = excluded.claimed_at,
+                 expires_at = excluded.expires_at
+             WHERE task_claims.expires_at <= excluded.claimed_at
+                OR task_claims.claimed_by = excluded.claimed_by
+             RETURNING claimed_by",
+        )
+        .bind(&[
+            JsValue::from_str(topic),
+            JsValue::from_str(task_id),
+            JsValue::from_str(who),
+            JsValue::from(now as f64),
+            JsValue::from(expires_at as f64),
+        ])?
+        .all()
+        .await?;
+    #[derive(serde::Deserialize)]
+    struct Row {
+        #[allow(dead_code)]
+        claimed_by: String,
+    }
+    Ok(!result.results::<Row>()?.is_empty())
+}
+
+/// Drop `who`'s claim on a task. False when `who` did not hold it.
+pub async fn release_claim(db: &D1Database, topic: &str, task_id: &str, who: &str) -> Result<bool> {
+    let result = db
+        .prepare(
+            "DELETE FROM task_claims WHERE topic = ?1 AND task_id = ?2 AND claimed_by = ?3
+             RETURNING task_id",
+        )
+        .bind(&[JsValue::from_str(topic), JsValue::from_str(task_id), JsValue::from_str(who)])?
+        .all()
+        .await?;
+    #[derive(serde::Deserialize)]
+    struct Row {
+        #[allow(dead_code)]
+        task_id: String,
+    }
+    Ok(!result.results::<Row>()?.is_empty())
+}
+
+/// Forget any claim on a task (it was completed or deleted).
+pub async fn delete_claim(db: &D1Database, topic: &str, task_id: &str) -> Result<()> {
+    db.prepare("DELETE FROM task_claims WHERE topic = ?1 AND task_id = ?2")
+        .bind(&[JsValue::from_str(topic), JsValue::from_str(task_id)])?
+        .run()
+        .await?;
+    Ok(())
+}
+
+pub async fn delete_claims_for_topic(db: &D1Database, topic: &str) -> Result<()> {
+    db.prepare("DELETE FROM task_claims WHERE topic = ?1")
+        .bind(&[JsValue::from_str(topic)])?
+        .run()
+        .await?;
+    Ok(())
+}
+
+/// True when a completion marker for `task_id` exists on the topic.
+pub async fn task_is_done(db: &D1Database, topic: &str, task_id: &str) -> Result<bool> {
+    let sql = format!(
+        "SELECT EXISTS(SELECT 1 FROM messages d WHERE d.topic = ?1 AND {} AND {} AND {} = ?2) AS done",
+        has_tag("d", "todo"),
+        has_tag("d", "done"),
+        marker_ref("d"),
+    );
+    let v = db
+        .prepare(&sql)
+        .bind(&[JsValue::from_str(topic), JsValue::from_str(task_id)])?
+        .first::<i64>(Some("done"))
+        .await?;
+    Ok(v.unwrap_or(0) != 0)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskStatus {
+    /// Not done and not under an active claim: free to pick up.
+    Open,
+    /// Not done, actively claimed.
+    Claimed,
+    Done,
+    All,
+}
+
+pub struct Task {
+    pub message: Message,
+    pub done: bool,
+    pub claimed_by: Option<String>,
+    pub claim_expires_at: Option<i64>,
+    /// Author of the first completion marker; None when a person ticked the
+    /// box in the UI (UI markers carry no author).
+    pub completed_by: Option<String>,
+}
+
+/// The tasks on a topic (messages tagged `todo` that are not themselves
+/// completion markers), oldest first, after the `after` seq cursor, filtered
+/// by status. Returns `(tasks, has_more)`.
+///
+/// Markers are aggregated once per call (the `markers` CTE) and probed with
+/// IN / an equality lookup, which SQLite serves from an automatic index on the
+/// materialized CTE — not a scan of every marker per task.
+pub async fn list_tasks(
+    db: &D1Database,
+    topic: &str,
+    status: TaskStatus,
+    now: i64,
+    after: i64,
+    limit: u32,
+    tag: Option<&str>,
+) -> Result<(Vec<Task>, bool)> {
+    let status_filter = match status {
+        TaskStatus::Open => "AND done = 0 AND claimed_by IS NULL",
+        TaskStatus::Claimed => "AND done = 0 AND claimed_by IS NOT NULL",
+        TaskStatus::Done => "AND done = 1",
+        TaskStatus::All => "",
+    };
+    let limit = limit.clamp(1, 500) as usize;
+    let sql = format!(
+        "WITH markers AS (
+             SELECT {dref} AS ref, MIN(d.seq) AS first_seq
+             FROM messages d
+             WHERE d.topic = ?1 AND {dt} AND {dd}
+             GROUP BY ref
+         ),
+         tasks AS (
+             SELECT m.id, m.topic, m.title, m.message, m.priority, m.tags, m.click, m.image,
+                    m.markdown, m.language, m.seq, m.author, m.reply_to, m.created_at,
+                    c.claimed_by, c.expires_at AS claim_expires_at,
+                    (m.id IN (SELECT ref FROM markers)) AS done,
+                    (SELECT f.author FROM messages f
+                      WHERE f.topic = ?1
+                        AND f.seq = (SELECT first_seq FROM markers WHERE ref = m.id)) AS completed_by
+             FROM messages m
+             LEFT JOIN task_claims c
+                    ON c.topic = m.topic AND c.task_id = m.id AND c.expires_at > ?2
+             WHERE m.topic = ?1 AND m.seq > ?3 AND {mt} AND NOT {md}
+               AND (?5 IS NULL OR instr(',' || COALESCE(m.tags, '') || ',', ',' || ?5 || ',') > 0)
+         )
+         SELECT * FROM tasks WHERE 1 = 1 {status_filter}
+         ORDER BY seq ASC LIMIT ?4",
+        dref = marker_ref("d"),
+        dt = has_tag("d", "todo"),
+        dd = has_tag("d", "done"),
+        mt = has_tag("m", "todo"),
+        md = has_tag("m", "done"),
+    );
+    let result = db
+        .prepare(&sql)
+        .bind(&[
+            JsValue::from_str(topic),
+            JsValue::from(now as f64),
+            JsValue::from(after as f64),
+            JsValue::from((limit + 1) as f64),
+            tag.map_or(JsValue::NULL, JsValue::from_str),
+        ])?
+        .all()
+        .await?;
+    let rows: Vec<TaskRow> = result.results()?;
+    let has_more = rows.len() > limit;
+    Ok((rows.into_iter().take(limit).map(Task::from).collect(), has_more))
+}
+
 pub async fn get_message(
     db: &D1Database,
     topic: &str,
     id: &str,
 ) -> Result<Option<Message>> {
-    let stmt = db.prepare(
-        "SELECT id, topic, title, message, priority, tags, click, image, markdown, language, created_at
-         FROM messages WHERE topic = ?1 AND id = ?2 LIMIT 1",
-    );
+    let stmt = db.prepare(&format!(
+        "SELECT {MESSAGE_COLUMNS} FROM messages WHERE topic = ?1 AND id = ?2 LIMIT 1"
+    ));
     let result = stmt
         .bind(&[JsValue::from_str(topic), JsValue::from_str(id)])?
         .first::<MessageRow>(None)
@@ -587,6 +943,9 @@ struct MessageRow {
     image: Option<String>,
     markdown: i32,
     language: Option<String>,
+    seq: Option<i64>,
+    author: Option<String>,
+    reply_to: Option<String>,
     created_at: i64,
 }
 
@@ -606,7 +965,61 @@ impl From<MessageRow> for Message {
             // the envelope shape of `message`.
             encrypted: false,
             language: row.language,
+            seq: row.seq,
+            author: row.author,
+            reply_to: row.reply_to,
             created_at: row.created_at,
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct TaskRow {
+    id: String,
+    topic: String,
+    title: Option<String>,
+    message: String,
+    priority: u8,
+    tags: Option<String>,
+    click: Option<String>,
+    image: Option<String>,
+    markdown: i32,
+    language: Option<String>,
+    seq: Option<i64>,
+    author: Option<String>,
+    reply_to: Option<String>,
+    created_at: i64,
+    claimed_by: Option<String>,
+    claim_expires_at: Option<i64>,
+    done: i64,
+    completed_by: Option<String>,
+}
+
+impl From<TaskRow> for Task {
+    fn from(r: TaskRow) -> Self {
+        let message = MessageRow {
+            id: r.id,
+            topic: r.topic,
+            title: r.title,
+            message: r.message,
+            priority: r.priority,
+            tags: r.tags,
+            click: r.click,
+            image: r.image,
+            markdown: r.markdown,
+            language: r.language,
+            seq: r.seq,
+            author: r.author,
+            reply_to: r.reply_to,
+            created_at: r.created_at,
+        }
+        .into();
+        Task {
+            message,
+            done: r.done != 0,
+            claimed_by: r.claimed_by,
+            claim_expires_at: r.claim_expires_at,
+            completed_by: r.completed_by,
         }
     }
 }

@@ -32,6 +32,33 @@ pub fn valid_language_tag(tag: &str) -> bool {
     true
 }
 
+/// `X-Author` / MCP `author`: a display label of at most 64 bytes with no
+/// control characters (it is rendered on every card and must not smuggle a
+/// newline into a log line or a forged header-looking prefix into a body).
+pub const AUTHOR_MAX_BYTES: usize = 64;
+
+pub fn valid_author(author: &str) -> bool {
+    let trimmed = author.trim();
+    !trimmed.is_empty()
+        && author.len() <= AUTHOR_MAX_BYTES
+        && !author.chars().any(|c| c.is_control())
+}
+
+/// Canonical stored form of a tag list: each tag trimmed, empties dropped,
+/// joined with a bare comma. The web UI splits on commas and trims, so it
+/// renders the same tags; SQL tag matching (`',' || tags || ','`) relies on it.
+pub fn normalize_tags(tags: &str) -> Option<String> {
+    let list: Vec<&str> = tags.split(',').map(str::trim).filter(|t| !t.is_empty()).collect();
+    (!list.is_empty()).then(|| list.join(","))
+}
+
+/// A message id as Pigeon issues them (a UUID), or anything shaped closely
+/// enough to be one: 1-64 ASCII alphanumerics and dashes. Used to validate
+/// `reply_to` before it is bound into a query.
+pub fn valid_message_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
 /// Hosts whose suffixes we trust to be real Web Push services. Anything else
 /// would let `/topic/push/subscribe` turn the worker into a generic HTTP-POST
 /// amplifier (an attacker registers an arbitrary URL, then every published
@@ -178,6 +205,18 @@ pub struct Message {
     // and the server never sees it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
+    // Per-topic sequence number (migration 0008): strictly increasing in the
+    // order messages became visible, never reused. The cursor agents page by;
+    // `created_at` is second-granular and loses same-second messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
+    // Self-declared display name (X-Author / MCP `author`). A label, not an
+    // identity: knowing the topic is still the only credential.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    // Id of the message this one answers (X-Reply-To / MCP `reply_to`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
     pub created_at: i64,
 }
 
@@ -278,6 +317,36 @@ mod tests {
         // Subtags are capped at 8 alphanumeric chars.
         assert!(!valid_language_tag("en-abcdefghi"));
         assert!(valid_language_tag("en-abcdefgh"));
+    }
+
+    #[test]
+    fn author_rejects_empty_long_and_control_chars() {
+        assert!(valid_author("planner-agent"));
+        assert!(valid_author("Claude (reviewer) 🐦"));
+        assert!(!valid_author(""));
+        assert!(!valid_author("   "));
+        assert!(!valid_author(&"a".repeat(65)));
+        assert!(valid_author(&"a".repeat(64)));
+        assert!(!valid_author("bot\nX-Title: forged"));
+        assert!(!valid_author("bot\u{0}"));
+    }
+
+    #[test]
+    fn normalize_tags_trims_each_tag_and_keeps_inner_spaces() {
+        assert_eq!(normalize_tags(" a , b ,c").as_deref(), Some("a,b,c"));
+        assert_eq!(normalize_tags("needs review, x").as_deref(), Some("needs review,x"));
+        assert_eq!(normalize_tags("todo,,done,").as_deref(), Some("todo,done"));
+        assert_eq!(normalize_tags(" , "), None);
+        assert_eq!(normalize_tags(""), None);
+    }
+
+    #[test]
+    fn message_id_accepts_uuid_and_rejects_sql_and_paths() {
+        assert!(valid_message_id("6f1c2a2e-1b8e-4a65-9d3b-1f6c0a0f2b11"));
+        assert!(!valid_message_id(""));
+        assert!(!valid_message_id("x' OR 1=1 --"));
+        assert!(!valid_message_id("../etc"));
+        assert!(!valid_message_id(&"a".repeat(65)));
     }
 
     #[test]

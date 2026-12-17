@@ -676,6 +676,16 @@ button {
   flex-shrink: 0;
 }
 
+.msg-author {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--color-text-secondary);
+  max-width: 12rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .msg-time {
   font-size: 0.8rem;
   color: var(--color-text-secondary);

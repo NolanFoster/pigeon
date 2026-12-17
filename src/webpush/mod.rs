@@ -807,6 +807,9 @@ mod tests {
             markdown: false,
             encrypted: false,
             language: None,
+            seq: None,
+            author: None,
+            reply_to: None,
             created_at: 1710000000,
         }
     }

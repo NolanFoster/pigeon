@@ -110,6 +110,17 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
             return Ok(Response::ok(SW_JS)?.with_headers(headers));
         }
         "/manifest.json" => return serve_static(MANIFEST_JSON, "application/json"),
+        // The MCP board guides as installable Claude Code skills:
+        // curl --create-dirs -o ~/.claude/skills/pigeon-message-board/SKILL.md <origin>/skills/pigeon-message-board/SKILL.md
+        "/skills/pigeon-message-board/SKILL.md" => {
+            return serve_static(routes::mcp::AGENT_GUIDE, "text/markdown; charset=utf-8")
+        }
+        "/skills/pigeon-human-communication/SKILL.md" => {
+            return serve_static(routes::mcp::HUMAN_GUIDE, "text/markdown; charset=utf-8")
+        }
+        "/skills/pigeon-coordinator/SKILL.md" => {
+            return serve_static(routes::mcp::COORDINATOR_GUIDE, "text/markdown; charset=utf-8")
+        }
         "/vendor/marked.min.js" => return serve_static(MARKED_JS, "application/javascript; charset=utf-8"),
         "/vendor/purify.min.js" => return serve_static(DOMPURIFY_JS, "application/javascript; charset=utf-8"),
         "/vendor/Sortable.min.js" => return serve_static(SORTABLE_JS, "application/javascript; charset=utf-8"),
@@ -158,6 +169,9 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     let resp = Router::with_data(ctx)
         .get_async("/vapid-key", routes::push::vapid_key)
         .post_async("/:topic", routes::publish::handle)
+        .post_async("/:topic/mcp", routes::mcp::handle)
+        .get_async("/:topic/mcp", routes::mcp::method_not_allowed)
+        .delete_async("/:topic/mcp", routes::mcp::method_not_allowed)
         .get_async("/:topic/json", routes::poll::handle)
         .get_async("/:topic/messages/:id", routes::poll::get_one)
         .get_async("/:topic/push/receipts", routes::push::receipts)
