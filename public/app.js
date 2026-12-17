@@ -37,6 +37,8 @@ const state = {
   // { id, topic } of the message the composer is replying to, or null. The
   // reply is sent with X-Reply-To so agents reading over MCP see the thread.
   replyingTo: null,
+  // True when the bottom composer drawer is open for a new message or reply.
+  composeOpen: false,
 };
 
 // fetch() resolves for 4xx/5xx, so a bare `await fetch(...)` inside a try block
@@ -497,6 +499,13 @@ document.addEventListener('click', (e) => {
       if (id) replyToMessage(id);
       break;
     }
+    case 'open-compose':
+      openCompose();
+      break;
+    case 'close-compose':
+      if (state.replyingTo) cancelReply();
+      else closeCompose({ restoreFocus: true });
+      break;
     case 'cancel-reply':
       cancelReply();
       break;
@@ -639,8 +648,12 @@ function handleLaunchURL(input) {
   const topic = url.searchParams.get('topic');
 
   // Manifest shortcuts (?action=subscribe / ?action=compose) are handled by
-  // init(); don't eat them when there's no topic to select.
-  if (action && !topic) return;
+  // init(); don't eat them when there's no topic to select. When the app is
+  // already open via launchQueue, honor ?action=compose directly.
+  if (action && !topic) {
+    if (action === 'compose' && state.activeTopic) openCompose({ focus: 'title' });
+    return;
+  }
 
   if (topic && isValidTopicName(topic)) {
     const tagsParam = url.searchParams.get('tags');
@@ -750,7 +763,7 @@ async function init() {
   }
 
   if (launchAction === 'compose' && state.activeTopic) {
-    document.getElementById('compose-title').focus();
+    openCompose({ focus: 'title' });
   }
 
   // If the URL fragment carries a share link (#topic=...&k=...&s=...&i=...),
@@ -1232,6 +1245,9 @@ function selectTopic(topic) {
     cancelReply({ restoreFocus: false });
   }
   const changed = state.activeTopic !== topic;
+  if (changed && state.composeOpen) {
+    state.composeOpen = false;
+  }
   state.activeTopic = topic;
   state.unreadCounts[topic] = 0;
   topicsSection.hidden = false;
@@ -1325,6 +1341,9 @@ function removeTopic(topic) {
       selectTopic(state.topics[0]);
     } else {
       state.activeTopic = null;
+      state.editing = null;
+      state.replyingTo = null;
+      state.composeOpen = false;
       topicsSection.hidden = true;
       messagesSection.hidden = true;
       renderTopicTabs();
@@ -2125,7 +2144,7 @@ function buildEmptyState(kind, topic) {
     wrap.append(title, hint);
   } else {
     title.textContent = 'Listening for messages';
-    hint.textContent = 'Use the compose area below or send one via HTTP:';
+    hint.textContent = 'Tap + to compose a message or send one via HTTP:';
     const cmd = document.createElement('code');
     cmd.className = 'empty-state-cmd';
     cmd.textContent = `curl -d "Hello!" ${location.origin}/${topic}`;
@@ -2226,10 +2245,18 @@ function placeCompose() {
     const slot = composeSlots.get(state.editing.id);
     if (slot && slot.isConnected) {
       if (composeEl.parentElement !== slot) slot.appendChild(composeEl);
+      syncComposeVisibility();
       return;
     }
   }
-  if (composeEl.parentElement !== composeHome) composeHome.appendChild(composeEl);
+  if (composeEl.parentElement !== composeHome) {
+    if (composeFab && composeFab.parentElement === composeHome) {
+      composeHome.insertBefore(composeEl, composeFab);
+    } else {
+      composeHome.appendChild(composeEl);
+    }
+  }
+  syncComposeVisibility();
 }
 
 function isTagActive(tag) {
@@ -2579,6 +2606,7 @@ function focusEditor() {
 function cancelEdit() {
   const wasEditing = state.editing && state.editing.id;
   state.editing = null;
+  state.composeOpen = false;
   composeTitle.value = '';
   if (composeTags) composeTags.value = '';
   if (composePriority) composePriority.value = '3';
@@ -2655,10 +2683,11 @@ function replyToMessage(id) {
   if (!msg) return;
   if (state.editing) cancelEdit();
   state.replyingTo = { id: msg.id, topic };
+  state.composeOpen = true;
   const label = replyLabel(msg);
   if (composeReplyLabel) composeReplyLabel.textContent = `Replying to ${label}`;
   if (composeReplyBanner) composeReplyBanner.hidden = false;
-  if (composeEl) composeEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  syncComposeVisibility();
   focusEditor();
   announce(`Replying to ${label}. Press Escape to cancel.`);
 }
@@ -2666,7 +2695,9 @@ function replyToMessage(id) {
 function cancelReply({ restoreFocus = true } = {}) {
   const was = state.replyingTo;
   state.replyingTo = null;
+  state.composeOpen = false;
   if (composeReplyBanner) composeReplyBanner.hidden = true;
+  syncComposeVisibility();
   if (restoreFocus && was) {
     const card = messageEls.get(currentIdFor(was.id));
     const btn = card && card.querySelector('[data-action="reply-msg"]');
@@ -2683,9 +2714,62 @@ const composeEditBanner = document.getElementById('compose-edit-banner');
 const composeReplyBanner = document.getElementById('compose-reply-banner');
 const composeReplyLabel = document.getElementById('compose-reply-label');
 const composeEl = document.querySelector('.compose');
+const composeFab = document.getElementById('compose-fab');
+const composeDrawerTitle = document.getElementById('compose-drawer-title');
 // Original parent of `.compose`, captured at startup so we can return the
 // form home after it gets transplanted into an inline edit slot.
 const composeHome = composeEl ? composeEl.parentElement : null;
+
+function hasComposeDraft() {
+  const title = composeTitle ? composeTitle.value.trim() : '';
+  const tags = composeTags ? composeTags.value.trim() : '';
+  const body = editor ? editor.getMarkdown().trim() : '';
+  return !!(title || tags || body);
+}
+
+function syncComposeVisibility() {
+  const isEditing = !!state.editing;
+  const isDrawerOpen = !isEditing && !!state.composeOpen && !!state.activeTopic;
+  const isVisible = isEditing || isDrawerOpen;
+  if (composeEl) {
+    composeEl.classList.toggle('is-open', isDrawerOpen);
+    composeEl.classList.toggle('is-inline-edit', isEditing);
+    composeEl.inert = !isVisible;
+  }
+  if (composeDrawerTitle) {
+    composeDrawerTitle.textContent = state.replyingTo ? 'Reply' : 'New message';
+  }
+  if (composeFab) {
+    const showFab = !!state.activeTopic && !isVisible;
+    composeFab.hidden = !showFab;
+    composeFab.setAttribute('aria-expanded', isDrawerOpen ? 'true' : 'false');
+    const hasDraft = !isEditing && !state.replyingTo && hasComposeDraft();
+    composeFab.classList.toggle('has-draft', hasDraft);
+    const fabLabel = hasDraft ? 'Resume draft message' : 'Compose message';
+    composeFab.setAttribute('aria-label', fabLabel);
+    composeFab.title = hasDraft ? 'Resume draft message' : 'New message';
+  }
+}
+
+function openCompose({ focus = 'editor' } = {}) {
+  if (!state.activeTopic) return;
+  if (state.editing) return;
+  state.composeOpen = true;
+  syncComposeVisibility();
+  if (focus === 'title' && composeTitle) {
+    composeTitle.focus();
+  } else {
+    focusEditor();
+  }
+}
+
+function closeCompose({ restoreFocus = false } = {}) {
+  state.composeOpen = false;
+  syncComposeVisibility();
+  if (restoreFocus && composeFab && !composeFab.hidden) {
+    composeFab.focus();
+  }
+}
 
 let editor = null;
 if (typeof toastui !== 'undefined' && toastui.Editor) {
@@ -2725,6 +2809,11 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && state.replyingTo) {
     e.preventDefault();
     cancelReply();
+    return;
+  }
+  if (e.key === 'Escape' && state.composeOpen) {
+    e.preventDefault();
+    closeCompose({ restoreFocus: true });
     return;
   }
   if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
@@ -2851,6 +2940,13 @@ async function sendMessage() {
     if (replyingTo) {
       state.replyingTo = null;
       if (composeReplyBanner) composeReplyBanner.hidden = true;
+    }
+    const shouldRestoreFabFocus = (composeEl && composeEl.contains(document.activeElement))
+      || document.activeElement === document.body;
+    state.composeOpen = false;
+    syncComposeVisibility();
+    if (shouldRestoreFabFocus && composeFab && !composeFab.hidden) {
+      composeFab.focus({ preventScroll: true });
     }
     announce(editing ? 'Message saved' : (replyingTo ? 'Reply sent' : 'Message sent'));
     if (publishedId) {
