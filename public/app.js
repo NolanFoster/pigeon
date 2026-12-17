@@ -508,6 +508,9 @@ document.addEventListener('click', (e) => {
     case 'share-topic':
       shareActiveTopic();
       break;
+    case 'connect-agent':
+      connectAgentToActiveTopic();
+      break;
     default:
       break;
   }
@@ -936,6 +939,51 @@ async function shareActiveTopic() {
   }
 }
 
+// Copies an MCP client config for this encrypted topic: the board's own MCP
+// endpoint plus the board key in a header. An agent connected this way gets
+// the normal tools; the server encrypts for it and keeps neither the key nor
+// the plaintext (see README, "Encrypted boards").
+async function connectAgentToActiveTopic() {
+  const topic = state.activeTopic;
+  if (!topic || !isE2eeTopic(topic)) return;
+  const meta = state.topicMeta[topic];
+  const rec = await PigeonKeystore.getTopicKey(topic);
+  if (!rec || !rec.passphrase) {
+    toastError('No passphrase stored for this topic, so there is nothing to connect an agent with.');
+    return;
+  }
+  const ok = await confirmDialog({
+    title: `Connect an agent to “${topic}”?`,
+    body: 'This copies an MCP server config that contains the board key. Anyone who has it can read and write every message in the topic, and the agent\'s app will see the decrypted messages. Paste it only into an agent you trust.',
+    confirmLabel: 'Copy config',
+  });
+  if (!ok) return;
+
+  // The passphrase alone is the key. A header can only carry visible ASCII,
+  // and a passphrase that looks like a link or its fields would be read as
+  // one, so those go as the full share link instead.
+  const plainKey = /^[\x21-\x7e]+$/.test(rec.passphrase) && !/^(https?:\/\/|#|(topic|k|s|i)=)/.test(rec.passphrase);
+  const key = plainKey
+    ? rec.passphrase
+    : `${location.origin}/#topic=${encodeURIComponent(topic)}&k=${encodeURIComponent(rec.passphrase)}&s=${encodeURIComponent(meta.salt)}&i=${meta.iter}`;
+  const config = {
+    mcpServers: {
+      pigeon: {
+        type: 'http',
+        url: `${location.origin}/${encodeURIComponent(topic)}/mcp`,
+        headers: { Authorization: `Bearer ${key}` },
+      },
+    },
+  };
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(config, null, 2));
+    showToast('Agent config copied. It contains the board key.', { tone: 'success' });
+  } catch (err) {
+    console.error('Clipboard write failed:', err);
+    toastError('Couldn\'t copy the config. Check clipboard permissions and try again.');
+  }
+}
+
 // Connect WebSocket for a topic
 async function connectTopic(topic) {
   if (state.eventSources[topic] || state.connectingTopics.has(topic)) return;
@@ -1190,6 +1238,8 @@ function selectTopic(topic) {
   messagesSection.hidden = false;
   const shareBtn = document.getElementById('share-topic-btn');
   if (shareBtn) shareBtn.hidden = !isE2eeTopic(topic);
+  const connectBtn = document.getElementById('connect-agent-btn');
+  if (connectBtn) connectBtn.hidden = !isE2eeTopic(topic);
   // Switching topics shouldn't replay the entrance animation for the whole
   // incoming list — only messages that arrive afterwards are "new".
   if (changed) {
