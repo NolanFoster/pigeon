@@ -647,3 +647,29 @@ test('the composer is pinned to the bottom and the docs panel is collapsible', a
   await usage.locator('summary.usage-summary').click();
   await expect(usage).toHaveAttribute('open', '');
 });
+
+test('saving an edit with spaced tags keeps the message in place', async ({ page, request, baseURL }) => {
+  const topic = `smoke-edittags-${Date.now()}`;
+  await page.goto('/');
+  await page.locator('#topic-input').fill(topic);
+  await page.locator('#subscribe-btn').click();
+  await expect(page.locator('.topic-tab.active')).toContainText(topic);
+
+  await request.post(`${baseURL}/${topic}`, { headers: { 'X-Title': 'Older' }, data: 'first' });
+  await request.post(`${baseURL}/${topic}`, { headers: { 'X-Title': 'Newer' }, data: 'second' });
+  await expect(page.locator('.message-card')).toHaveCount(2, { timeout: 15_000 });
+  const titles = () => page.locator('.message-card .msg-title')
+    .evaluateAll(els => els.map(el => el.firstChild.textContent.trim()));
+  expect(await titles()).toEqual(['Newer', 'Older']);
+
+  // The server stores `a, b` as `a,b`; the edit echo must still be recognised
+  // as the edit, not arrive as a new message at the top.
+  await page.locator('.message-card', { hasText: 'Older' }).locator('.edit-btn:not(.delete-btn)').click();
+  await page.locator('#compose-tags').fill('alpha, beta');
+  await page.locator('#send-btn').click();
+
+  await expect.poll(async () => (await page.locator('.message-card .msg-tags').allTextContents()).join('|'))
+    .toContain('alpha');
+  expect(await titles()).toEqual(['Newer', 'Older']);
+  await expect(page.locator('.message-card')).toHaveCount(2);
+});

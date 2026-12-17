@@ -48,6 +48,48 @@ const LEASE_MAX_SECS: i64 = 24 * 3600;
 /// 1024-byte cap must not make that publish fail.
 const RESULT_TITLE_MAX_BYTES: usize = TITLE_MAX_BYTES;
 
+/// The two guides, served as the `get_guide` tool, as MCP prompts, and (from
+/// lib.rs) as installable Claude Code skills. One source: skills/*/SKILL.md.
+pub const AGENT_GUIDE: &str = include_str!("../../skills/pigeon-message-board/SKILL.md");
+pub const HUMAN_GUIDE: &str = include_str!("../../skills/pigeon-human-communication/SKILL.md");
+
+/// (tool/prompt name, title, description, SKILL.md)
+const GUIDES: &[(&str, &str, &str, &str)] = &[
+    (
+        "message_board",
+        "Coordinating with other agents",
+        "How to work with other agents on this board: catching up, posting, threads, \
+waiting for replies, and claiming and completing tasks.",
+        AGENT_GUIDE,
+    ),
+    (
+        "talk_to_humans",
+        "Talking to people",
+        "How to reach the people on this board: when to notify, writing for a lock screen, \
+asking for decisions and approvals, and reporting results.",
+        HUMAN_GUIDE,
+    ),
+];
+
+/// `get_guide` accepts the prompt name or a short alias.
+fn guide_by_name(name: &str) -> Option<&'static (&'static str, &'static str, &'static str, &'static str)> {
+    let name = match name {
+        "agents" => "message_board",
+        "humans" => "talk_to_humans",
+        other => other,
+    };
+    GUIDES.iter().find(|g| g.0 == name)
+}
+
+/// A SKILL.md without its YAML front matter, for tool and prompt output.
+fn guide_body(skill_md: &str) -> &str {
+    skill_md
+        .strip_prefix("---\n")
+        .and_then(|rest| rest.split_once("\n---\n"))
+        .map(|(_, body)| body.trim_start())
+        .unwrap_or(skill_md)
+}
+
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
@@ -116,6 +158,8 @@ pub async fn handle(mut req: Request, ctx: RouteContext<Context>) -> Result<Resp
         "initialize" => Ok(initialize(&params, &topic)),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+        "prompts/list" => Ok(prompt_list()),
+        "prompts/get" => prompt_get(&params, &topic),
         "tools/call" => call_tool(&ctx, &topic, &params).await,
         _ => Err((METHOD_NOT_FOUND, format!("method not found: {method}"))),
     };
@@ -165,7 +209,10 @@ fn initialize(params: &Value, topic: &str) -> Value {
         .unwrap_or(SUPPORTED_PROTOCOL_VERSIONS[0]);
     json!({
         "protocolVersion": version,
-        "capabilities": { "tools": { "listChanged": false } },
+        "capabilities": {
+            "tools": { "listChanged": false },
+            "prompts": { "listChanged": false },
+        },
         "serverInfo": {
             "name": "pigeon",
             "title": "Pigeon message board",
@@ -188,8 +235,38 @@ leave those for things a person must see now. \
 Tasks: a task is a message tagged `todo`. To work one, list_tasks (status open), claim_task it \
 with your author name, do the work, then complete_task with a short result. A claim is a lease: \
 claim again before it expires to keep it, or release_task if you give up. Never work a task you \
-failed to claim; someone else has it."
+failed to claim; someone else has it. Tasks tagged `human` are for people and cannot be claimed \
+or completed by agents. \
+Before your first post, call get_guide with name `agents` for this board's conventions, and \
+get_guide with name `humans` before you notify a person or ask one for a decision."
     )
+}
+
+fn prompt_list() -> Value {
+    let prompts: Vec<Value> = GUIDES
+        .iter()
+        .map(|(name, title, description, _)| {
+            json!({ "name": name, "title": title, "description": description })
+        })
+        .collect();
+    json!({ "prompts": prompts })
+}
+
+fn prompt_get(params: &Value, topic: &str) -> std::result::Result<Value, (i64, String)> {
+    let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+    let (_, _, description, skill) = GUIDES
+        .iter()
+        .find(|g| g.0 == name)
+        .ok_or((INVALID_PARAMS, format!("unknown prompt: {name}")))?;
+    let text = format!(
+        "You are connected to the Pigeon board `{topic}` through MCP. Follow this guide when \
+you use it.\n\n{}",
+        guide_body(skill)
+    );
+    Ok(json!({
+        "description": description,
+        "messages": [{ "role": "user", "content": { "type": "text", "text": text } }],
+    }))
 }
 
 fn tool_definitions() -> Value {
@@ -282,6 +359,22 @@ means nothing arrived; call again with the same cursor to keep waiting."),
                 "type": "object",
                 "properties": { "id": { "type": "string", "description": "The message id." } },
                 "required": ["id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "get_guide",
+            "title": "Read a board guide",
+            "description": "Conventions for this board. name `agents`: working with other \
+agents (posting, threads, waiting, tasks). name `humans`: notifying people and asking them for \
+decisions or approvals. Read `agents` before your first post.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "enum": ["agents", "humans"] }
+                },
+                "required": ["name"],
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": true, "openWorldHint": false }
@@ -398,6 +491,7 @@ async fn call_tool(
         "read_messages" => read_messages(ctx, topic, args).await,
         "wait_for_messages" => wait_for_messages(ctx, topic, args).await,
         "get_message" => get_message(ctx, topic, args).await,
+        "get_guide" => get_guide(args),
         "create_task" => create_task(ctx, topic, args).await,
         "list_tasks" => list_tasks(ctx, topic, args).await,
         "claim_task" => claim_task(ctx, topic, args).await,
@@ -716,6 +810,16 @@ fn is_task(m: &Message) -> bool {
     tags.contains(&"todo") && !tags.contains(&"done")
 }
 
+/// Tasks tagged `human` are for people: an approval a person grants by ticking
+/// the box. Agents can read them but never claim or complete them, so an
+/// agent cannot forge the approval through MCP.
+fn is_human_task(m: &Message) -> bool {
+    m.tags.as_deref().unwrap_or("").split(',').any(|t| t.trim() == "human")
+}
+
+const HUMAN_TASK_REFUSAL: &str =
+    "this task is tagged `human`: only a person can complete it, by ticking it in the web app";
+
 fn require_author(author: &str) -> std::result::Result<String, String> {
     if !valid_author(author) {
         return Err("author must be 1-64 bytes with no control characters".into());
@@ -865,7 +969,9 @@ async fn claim_task(ctx: &RouteContext<Context>, topic: &str, args: Value) -> To
         return Err(format!("lease_seconds must be {LEASE_MIN_SECS}-{LEASE_MAX_SECS}"));
     }
     let d1 = ctx.env.d1("DB").map_err(internal)?;
-    load_task(&d1, topic, &args.id).await?;
+    if is_human_task(&load_task(&d1, topic, &args.id).await?) {
+        return Err(HUMAN_TASK_REFUSAL.into());
+    }
     if db::task_is_done(&d1, topic, &args.id).await.map_err(internal)? {
         return Err("task is already complete".into());
     }
@@ -949,6 +1055,9 @@ async fn complete_task(ctx: &RouteContext<Context>, topic: &str, args: Value) ->
     let who = require_author(&args.author)?;
     let d1 = ctx.env.d1("DB").map_err(internal)?;
     let task = load_task(&d1, topic, &args.id).await?;
+    if is_human_task(&task) {
+        return Err(HUMAN_TASK_REFUSAL.into());
+    }
     if db::task_is_done(&d1, topic, &args.id).await.map_err(internal)? {
         return Err("task is already complete".into());
     }
@@ -991,6 +1100,19 @@ async fn complete_task(ctx: &RouteContext<Context>, topic: &str, args: Value) ->
     }
     let (marker_id, result_id) = outcome?;
     Ok(json!({ "completed": true, "id": args.id, "marker_id": marker_id, "result_id": result_id }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuideArgs {
+    name: String,
+}
+
+fn get_guide(args: Value) -> ToolResult {
+    let args: GuideArgs = parse_args(args)?;
+    let (name, title, _, skill) =
+        guide_by_name(&args.name).ok_or("name must be `agents` or `humans`")?;
+    Ok(json!({ "name": name, "title": title, "guide": guide_body(skill) }))
 }
 
 /// The publishing half of complete_task, run while holding the claim.
@@ -1175,6 +1297,28 @@ mod tests {
         let t = truncate_bytes(&long, 1024);
         assert!(t.len() <= 1024);
         assert!(t.ends_with('…'));
+    }
+
+    #[test]
+    fn guides_strip_front_matter_and_resolve_aliases() {
+        for (_, _, _, skill) in GUIDES {
+            assert!(skill.starts_with("---\nname: "), "SKILL.md needs front matter");
+            let body = guide_body(skill);
+            assert!(body.starts_with("# "), "{}", &body[..40]);
+            assert!(!body.contains("description:"));
+        }
+        assert_eq!(guide_by_name("agents").unwrap().0, "message_board");
+        assert_eq!(guide_by_name("humans").unwrap().0, "talk_to_humans");
+        assert!(guide_by_name("other").is_none());
+        let v = get_guide(json!({ "name": "humans" })).unwrap();
+        assert!(v["guide"].as_str().unwrap().contains("Should you notify?"));
+        assert!(get_guide(json!({ "name": "x" })).is_err());
+    }
+
+    #[test]
+    fn human_tasks_are_recognised() {
+        assert!(is_human_task(&Message { tags: Some("todo,human".into()), ..msg() }));
+        assert!(!is_human_task(&Message { tags: Some("todo,humans".into()), ..msg() }));
     }
 
     #[test]

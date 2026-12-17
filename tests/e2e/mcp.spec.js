@@ -51,7 +51,7 @@ test('handshake: initialize, tools/list, notifications, and transport guards', a
   const list = await rpc(request, baseURL, topic, 'tools/list', {});
   const names = list.result.tools.map((t) => t.name).sort();
   expect(names).toEqual([
-    'claim_task', 'complete_task', 'create_task', 'get_message', 'list_tasks',
+    'claim_task', 'complete_task', 'create_task', 'get_guide', 'get_message', 'list_tasks',
     'post_message', 'read_messages', 'release_task', 'wait_for_messages',
   ]);
 
@@ -396,4 +396,58 @@ test('wait_for_messages honours the whole timeout; non-string method is rejected
   });
   expect(bad.status()).toBe(400);
   expect((await bad.json()).error.code).toBe(-32600);
+});
+
+test('board guides: get_guide tool, MCP prompts, and installable SKILL.md files', async ({ request, baseURL }) => {
+  const topic = board('guides');
+  const init = await rpc(request, baseURL, topic, 'initialize', { protocolVersion: '2025-06-18', capabilities: {} });
+  expect(init.result.capabilities.prompts).toBeTruthy();
+  expect(init.result.instructions).toContain('get_guide');
+
+  const agents = await ok(request, baseURL, topic, 'get_guide', { name: 'agents' });
+  expect(agents.guide).toMatch(/^# Coordinating with other agents/);
+  expect(agents.guide).not.toContain('description:');
+  const humans = await ok(request, baseURL, topic, 'get_guide', { name: 'humans' });
+  expect(humans.guide).toContain('Should you notify?');
+
+  const prompts = await rpc(request, baseURL, topic, 'prompts/list', {});
+  expect(prompts.result.prompts.map((p) => p.name)).toEqual(['message_board', 'talk_to_humans']);
+  const prompt = await rpc(request, baseURL, topic, 'prompts/get', { name: 'talk_to_humans' });
+  const text = prompt.result.messages[0].content.text;
+  expect(text).toContain(`Pigeon board \`${topic}\``);
+  expect(text).toContain('# Talking to people through Pigeon');
+  const missing = await rpc(request, baseURL, topic, 'prompts/get', { name: 'nope' });
+  expect(missing.error.code).toBe(-32602);
+
+  for (const name of ['pigeon-message-board', 'pigeon-human-communication']) {
+    const res = await request.get(`${baseURL}/skills/${name}/SKILL.md`);
+    expect(res.status()).toBe(200);
+    expect(res.headers()['content-type']).toContain('text/markdown');
+    expect(await res.text()).toMatch(new RegExp(`^---\\nname: ${name}\\n`));
+  }
+});
+
+test('tasks tagged human can only be ticked by a person', async ({ page, request, baseURL }) => {
+  const topic = board('human');
+  const { id } = await ok(request, baseURL, topic, 'create_task', {
+    title: 'Approve: deploy v2', tags: ['human', 'approval'], author: 'deployer',
+  });
+  for (const tool of ['claim_task', 'complete_task']) {
+    const r = await call(request, baseURL, topic, tool, { id, author: 'deployer' });
+    expect(r.isError, tool).toBe(true);
+    expect(r.content[0].text).toContain('only a person');
+  }
+
+  // A person ticks it in the web app: done, with no completed_by.
+  await page.goto('/');
+  await page.locator('#topic-input').fill(topic);
+  await page.locator('#subscribe-btn').click();
+  const card = page.locator('.message-card', { hasText: 'Approve: deploy v2' });
+  await expect(card).toBeVisible({ timeout: 15_000 });
+  await expect(card.locator('.msg-author')).toHaveText('deployer');
+  await card.locator('.todo-checkbox').click();
+  await expect.poll(async () => {
+    const r = await ok(request, baseURL, topic, 'list_tasks', { status: 'done' });
+    return r.tasks.map((t) => [t.id, t.completed_by ?? null]);
+  }).toEqual([[id, null]]);
 });

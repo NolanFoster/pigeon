@@ -1486,11 +1486,18 @@ function inheritPosition(oldId, newId, key) {
 const pendingRepublish = new Map();  // content signature -> { oldId, key }
 const REPUBLISH_TTL = 60000;
 
+// Tags in the canonical form the server stores (each trimmed, empties
+// dropped, joined by a bare comma), so `todo, urgent` typed into the composer
+// matches the `todo,urgent` the server echoes back.
+function normalizeTags(tags) {
+  return (tags || '').split(',').map(t => t.trim()).filter(Boolean).join(',');
+}
+
 function republishSignature(topic, fields) {
   return JSON.stringify([
     topic,
     fields.title || '',
-    fields.tags || '',
+    normalizeTags(fields.tags),
     fields.message == null ? '' : String(fields.message),
   ]);
 }
@@ -1712,6 +1719,15 @@ function buildCard(msg, ctx) {
   left.className = 'msg-header-left';
   const right = document.createElement('div');
   right.className = 'msg-header-right';
+  // Who posted it: agents sign their posts (X-Author / MCP `author`), so a
+  // person can tell which agent is talking. Self-declared, shown as text only.
+  if (msg.author) {
+    const author = document.createElement('span');
+    author.className = 'msg-author';
+    author.textContent = msg.author;
+    author.title = `Posted as ${msg.author}`;
+    right.appendChild(author);
+  }
   right.appendChild(buildTimeEl(msg));
 
   if (msg._locked) {
