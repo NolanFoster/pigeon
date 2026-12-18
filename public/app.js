@@ -715,11 +715,16 @@ async function init() {
     // A deploy ships a new service worker (its cache is named after the
     // build). When it takes over a page that was already running an older
     // one, offer a reload instead of leaving old code on screen. The first
-    // install also fires controllerchange, but there was no controller yet.
-    const hadController = !!navigator.serviceWorker.controller;
+    // install also fires controllerchange, but there was no controller yet:
+    // skip that one and offer a reload for every takeover after it.
+    let hasController = !!navigator.serviceWorker.controller;
     let updateOffered = false;
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (!hadController || updateOffered) return;
+      if (!hasController) {
+        hasController = true;
+        return;
+      }
+      if (updateOffered) return;
       updateOffered = true;
       showToast('A new version of Pigeon is ready.', {
         actionLabel: 'Reload',
