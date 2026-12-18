@@ -38,8 +38,11 @@ test('topics saved to a file come back after the browser is cleared', async ({ b
   await page.locator('#app-dialog-confirm').click();
   const download = await downloadPromise;
   expect(download.suggestedFilename()).toMatch(/^pigeon-topics-\d{4}-\d{2}-\d{2}\.json$/);
-  const file = await download.path();
-  const backup = JSON.parse(readFileSync(file, 'utf8'));
+  // Playwright deletes a download when its context closes, so keep the bytes
+  // and upload those into the fresh browser below.
+  const fileBytes = readFileSync(await download.path());
+  const file = { name: download.suggestedFilename(), mimeType: 'application/json', buffer: fileBytes };
+  const backup = JSON.parse(fileBytes.toString('utf8'));
   expect(backup.kind).toBe('pigeon-topics');
   expect(backup.topics.map(t => t.name)).toEqual([plain, secret]);
   expect(backup.topics[1]).toMatchObject({ e2ee: true, passphrase, salt: metaBefore.salt, iter: metaBefore.iter });
