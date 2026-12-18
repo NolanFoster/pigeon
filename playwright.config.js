@@ -7,7 +7,8 @@ export default defineConfig({
   fullyParallel: false,
   retries: 0,
   workers: 1,
-  reporter: [['list']],
+  // In CI, also report failures as GitHub annotations so they show on the PR.
+  reporter: process.env.CI ? [['list'], ['github']] : [['list']],
   use: {
     baseURL: process.env.PIGEON_URL || 'http://localhost:8787',
     trace: 'retain-on-failure',
