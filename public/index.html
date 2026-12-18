@@ -33,7 +33,23 @@
     </header>
 
     <main id="main" tabindex="-1">
-      <section class="subscribe-form" aria-labelledby="subscribe-heading">
+      <section id="topics-section" class="topics" hidden aria-labelledby="topics-heading">
+        <h2 id="topics-heading" class="visually-hidden">Subscribed topics</h2>
+        <div class="topics-bar">
+          <button type="button" id="add-topic-btn" class="add-topic-btn" data-action="toggle-add-topic" aria-expanded="false" aria-controls="subscribe-form" aria-label="Add a topic" title="Add a topic">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="12" y1="5" x2="12" y2="19"></line>
+              <line x1="5" y1="12" x2="19" y2="12"></line>
+            </svg>
+          </button>
+          <nav class="topic-tabs-scroller" aria-label="Subscribed topics">
+            <div id="topic-tabs" class="topic-tabs" role="tablist" aria-label="Subscribed topics"></div>
+          </nav>
+          <p id="connection-status" class="connection-status" hidden></p>
+        </div>
+      </section>
+
+      <section id="subscribe-form" class="subscribe-form" aria-labelledby="subscribe-heading">
         <h2 id="subscribe-heading" class="visually-hidden">Subscribe to a topic</h2>
         <div class="input-group">
           <label for="topic-input" class="visually-hidden">Topic name</label>
@@ -53,25 +69,25 @@
         </div>
       </section>
 
-      <section id="topics-section" class="topics" hidden aria-labelledby="topics-heading">
-        <div class="topics-header">
-          <h2 id="topics-heading">Subscribed Topics</h2>
-          <div class="topics-header-actions">
-            <p id="connection-status" class="connection-status" hidden></p>
-          </div>
-        </div>
-        <nav aria-label="Subscribed topics">
-          <div id="topic-tabs" class="topic-tabs" role="tablist" aria-label="Subscribed topics"></div>
-        </nav>
-      </section>
-
       <section id="messages-section" class="messages" hidden aria-label="Messages">
         <div class="messages-header">
           <p id="offline-history-notice" class="offline-history-notice" role="status" hidden>Offline — showing cached messages.</p>
-          <button id="share-topic-btn" class="btn btn-tertiary share-btn" data-action="share-topic" hidden>Share encrypted link</button>
-          <button id="connect-agent-btn" class="btn btn-tertiary share-btn" data-action="connect-agent" hidden>Connect agent</button>
-          <button id="clear-completed-btn" class="btn btn-tertiary btn-destructive clear-btn" hidden>Clear completed</button>
-          <button id="clear-messages-btn" class="btn btn-tertiary btn-destructive clear-btn">Clear</button>
+          <div id="tag-filter-slot" class="tag-filter-slot"></div>
+          <div class="topic-menu-wrap">
+            <button type="button" id="topic-menu-btn" class="topic-menu-btn" data-action="toggle-topic-menu" aria-expanded="false" aria-controls="topic-menu" aria-label="Topic actions" title="Topic actions">
+              <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <circle cx="5" cy="12" r="2"></circle>
+                <circle cx="12" cy="12" r="2"></circle>
+                <circle cx="19" cy="12" r="2"></circle>
+              </svg>
+            </button>
+            <div id="topic-menu" class="topic-menu" hidden>
+              <button id="share-topic-btn" class="topic-menu-item" data-action="share-topic" hidden>Share encrypted link</button>
+              <button id="connect-agent-btn" class="topic-menu-item" data-action="connect-agent" hidden>Connect agent</button>
+              <button id="clear-completed-btn" class="topic-menu-item is-destructive" hidden>Clear completed</button>
+              <button id="clear-messages-btn" class="topic-menu-item is-destructive">Clear all messages</button>
+            </div>
+          </div>
         </div>
         <div id="messages-list" class="messages-list" role="tabpanel" tabindex="-1"></div>
         <div id="compose-drawer" class="compose" role="region" aria-label="Compose a message" inert>

@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { openTopicMenu } from './helpers.js';
 import { spawn, execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
@@ -266,6 +267,7 @@ test('the web app copies a config that connects an agent, with no terminal', asy
   await page.locator('#app-dialog-confirm').click();
   await expect(page.locator('.message-card', { hasText: 'already here' })).toBeVisible({ timeout: 15_000 });
 
+  await openTopicMenu(page);
   await page.locator('#connect-agent-btn').click();
   await expect(page.locator('#app-dialog')).toContainText('Anyone who has it can read and write');
   await page.locator('#app-dialog-confirm').click();
@@ -316,9 +318,10 @@ test('Connect agent locks the board before it copies a config', async ({ page, r
   // Opened in the web app only: the server has never seen a key or an envelope.
   await page.goto(`/${new URL(link).hash}`);
   await page.locator('#app-dialog-confirm').click();
-  await expect(page.locator('#connect-agent-btn')).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('#connect-agent-btn')).toHaveJSProperty('hidden', false, { timeout: 15_000 });
   expect(await lockedInstructions(request, baseURL, topic)).toBe(false);
 
+  await openTopicMenu(page);
   await page.locator('#connect-agent-btn').click();
   await page.locator('#app-dialog-confirm').click();
   await expect(page.getByText('Agent config copied')).toBeVisible();

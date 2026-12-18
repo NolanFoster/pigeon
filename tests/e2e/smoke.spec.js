@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { openAddTopic, openTopicMenu } from './helpers.js';
 
 test('subscribe, receive a message, and copy it', async ({ page, request, baseURL }) => {
   const topic = `smoke-${Date.now()}`;
@@ -6,6 +7,7 @@ test('subscribe, receive a message, and copy it', async ({ page, request, baseUR
   await page.goto('/');
   await expect(page.locator('h1')).toContainText('Pigeon');
 
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
 
@@ -48,6 +50,7 @@ test('message images reserve layout space and use their title as alt text', asyn
   const title = 'A field of wildflowers';
 
   await page.goto('/');
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
   await expect(page.locator('.topic-tab.active')).toContainText(topic);
@@ -73,6 +76,7 @@ test('clicking a link in a message does not navigate the app away', async ({ pag
   const topic = `smoke-link-${Date.now()}`;
 
   await page.goto('/');
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
   await expect(page.locator('.topic-tab.active')).toContainText(topic);
@@ -111,6 +115,7 @@ test('tag filter hides non-matching messages', async ({ page, request, baseURL }
   const topic = `smoke-filter-${Date.now()}`;
 
   await page.goto('/');
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
   await expect(page.locator('.topic-tab.active')).toContainText(topic);
@@ -144,6 +149,7 @@ test('tag shortcodes decorate the label instead of replacing it', async ({ page,
   const topic = `smoke-emoji-${Date.now()}`;
 
   await page.goto('/');
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
   await expect(page.locator('.topic-tab.active')).toContainText(topic);
@@ -173,6 +179,7 @@ test('multi-tag filtering is AND-ed, per-topic, and reflected in the URL', async
   const topic = `smoke-multi-${Date.now()}`;
 
   await page.goto('/');
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
   await expect(page.locator('.topic-tab.active')).toContainText(topic);
@@ -221,6 +228,7 @@ test('end-to-end encrypted topic: only subscribers with passphrase can read', as
   const titleText = 'Secret';
 
   await page.goto('/');
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#e2ee-checkbox').check();
   await page.locator('#e2ee-passphrase').fill(passphrase);
@@ -270,6 +278,7 @@ test('topics can be reordered via drag and drop', async ({ page }) => {
   // Add three topics
   const topics = ['topic-a', 'topic-b', 'topic-c'];
   for (const topic of topics) {
+    await openAddTopic(page);
     await page.locator('#topic-input').fill(topic);
     await page.locator('#subscribe-btn').click();
     await expect(page.locator('.topic-tab.active')).toContainText(topic);
@@ -327,6 +336,7 @@ test('topic tabs support click-to-switch and click-to-close with multiple topics
   }
 
   for (const t of ['click-a', 'click-b', 'click-c']) {
+    await openAddTopic(page);
     await page.locator('#topic-input').fill(t);
     await page.locator('#subscribe-btn').click();
     await expect(page.locator('.topic-tab.active')).toContainText(t);
@@ -353,6 +363,7 @@ test('Clear requires confirmation and can be cancelled', async ({ page, request,
   const topic = `smoke-clear-${Date.now()}`;
 
   await page.goto('/');
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
   await expect(page.locator('.topic-tab.active')).toContainText(topic);
@@ -361,6 +372,7 @@ test('Clear requires confirmation and can be cancelled', async ({ page, request,
   await expect(page.locator('.message-card')).toHaveCount(1, { timeout: 15_000 });
 
   // Cancelling the dialog must leave the messages alone.
+  await openTopicMenu(page);
   await page.locator('#clear-messages-btn').click();
   const dialog = page.locator('#app-dialog');
   await expect(dialog).toBeVisible();
@@ -370,6 +382,7 @@ test('Clear requires confirmation and can be cancelled', async ({ page, request,
   await expect(page.locator('.message-card')).toHaveCount(1);
 
   // Confirming deletes and reports what happened.
+  await openTopicMenu(page);
   await page.locator('#clear-messages-btn').click();
   await page.locator('#app-dialog-confirm').click();
   await expect(page.locator('.message-card')).toHaveCount(0);
@@ -379,6 +392,7 @@ test('Clear requires confirmation and can be cancelled', async ({ page, request,
 test('unsubscribing a plain topic offers an undo', async ({ page }) => {
   await page.goto('/');
   const topic = `smoke-undo-${Date.now()}`;
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
   await expect(page.locator('.topic-tab')).toHaveCount(1);
@@ -395,6 +409,7 @@ test('an arriving message does not steal keyboard focus', async ({ page, request
   const topic = `smoke-focus-${Date.now()}`;
 
   await page.goto('/');
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
   await expect(page.locator('.topic-tab.active')).toContainText(topic);
@@ -420,6 +435,7 @@ test('tag chips are reachable and operable by keyboard', async ({ page, request,
   const topic = `smoke-kbd-${Date.now()}`;
 
   await page.goto('/');
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
   await expect(page.locator('.topic-tab.active')).toContainText(topic);
@@ -440,6 +456,7 @@ test('tag chips are reachable and operable by keyboard', async ({ page, request,
 test('topic tabs implement the ARIA tabs pattern with arrow-key navigation', async ({ page }) => {
   await page.goto('/');
   for (const t of ['kb-a', 'kb-b']) {
+    await openAddTopic(page);
     await page.locator('#topic-input').fill(t);
     await page.locator('#subscribe-btn').click();
     await expect(page.locator('.topic-tab.active')).toContainText(t);
@@ -463,6 +480,7 @@ test('a failed publish reports the error and keeps the composed text', async ({ 
   const topic = `smoke-fail-${Date.now()}`;
 
   await page.goto('/');
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
   await expect(page.locator('.topic-tab.active')).toContainText(topic);
@@ -489,6 +507,7 @@ test('ticking a todo below the top of the list keeps its place and keeps focus',
   const topic = `smoke-todo-${Date.now()}`;
 
   await page.goto('/');
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
   await expect(page.locator('.topic-tab.active')).toContainText(topic);
@@ -534,6 +553,7 @@ test('ticking a markdown task keeps its message in place and keeps focus', async
   const topic = `smoke-mdtask-${Date.now()}`;
 
   await page.goto('/');
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
   await expect(page.locator('.topic-tab.active')).toContainText(topic);
@@ -573,6 +593,7 @@ test('ticking a markdown task keeps its message in place and keeps focus', async
 test('todo cards avoid duplicate title and body content', async ({ page, request, baseURL }) => {
   const topic = `smoke-card-${Date.now()}`;
   await page.goto('/');
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
 
@@ -593,6 +614,7 @@ test('todo cards avoid duplicate title and body content', async ({ page, request
 test('deleting a message requires confirmation', async ({ page, request, baseURL }) => {
   const topic = `smoke-delete-${Date.now()}`;
   await page.goto('/');
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
   const res = await request.post(`${baseURL}/${topic}`, { headers: { 'X-Title': 'Disposable' }, data: 'remove me' });
@@ -615,6 +637,7 @@ test('deleting a message requires confirmation', async ({ page, request, baseURL
 test('untitled messages lead with their body instead of the topic name', async ({ page, request, baseURL }) => {
   const topic = `smoke-untitled-${Date.now()}`;
   await page.goto('/');
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
   const res = await request.post(`${baseURL}/${topic}`, { data: 'Body with no title' });
@@ -631,6 +654,7 @@ test('the composer tucks behind the bottom-right plus button and opens as a bott
 
   // Subscribe so the messages section is shown.
   const topic = `smoke-compose-${Date.now()}`;
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
   await expect(page.locator('.topic-tab.active')).toContainText(topic);
@@ -688,6 +712,7 @@ test('the composer tucks behind the bottom-right plus button and opens as a bott
 test('saving an edit with spaced tags keeps the message in place', async ({ page, request, baseURL }) => {
   const topic = `smoke-edittags-${Date.now()}`;
   await page.goto('/');
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
   await expect(page.locator('.topic-tab.active')).toContainText(topic);

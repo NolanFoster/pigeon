@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { openAddTopic } from './helpers.js';
 
 // Web Push can't be exercised for real in headless Chromium — there's no push
 // service to hand out an endpoint. Everything under test here is the app's own
@@ -81,6 +82,7 @@ async function openSettings(page) {
 }
 
 async function subscribeTopic(page, topic) {
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
   await expect(page.locator('.topic-tab.active')).toContainText(topic);
