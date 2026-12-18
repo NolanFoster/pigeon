@@ -43,6 +43,30 @@ impl TopicRoom {
             return Response::error("Too Many Connections", 429);
         }
 
+        let topic = url
+            .query_pairs()
+            .find(|(k, _)| k == "topic")
+            .map(|(_, v)| v.to_string());
+        let since = db::parse_since(
+            url.query_pairs()
+                .find(|(k, _)| k == "since")
+                .map(|(_, v)| v)
+                .as_deref(),
+        );
+
+        // A message-id cursor must resolve before we accept the socket: a bad
+        // id is a 400, not a live socket that silently missed the gap. The
+        // JSON poll path makes the same check.
+        let mut cursor_row: Option<(i64, i64)> = None;
+        if let (Some(db::Since::MessageId(id)), Some(topic)) = (&since, &topic) {
+            if let Ok(database) = self.env.d1("DB") {
+                match db::resolve_cursor(&database, topic, id).await? {
+                    Some(row) => cursor_row = Some(row),
+                    None => return Response::error("since invalid", 400),
+                }
+            }
+        }
+
         let pair = WebSocketPair::new()?;
         let server = pair.server.clone();
         let client = pair.client;
@@ -54,25 +78,26 @@ impl TopicRoom {
         // replay, eliminating the otherwise unavoidable subscribe/publish gap.
         self.connections.borrow_mut().push(server.clone());
 
-        let topic = url
-            .query_pairs()
-            .find(|(k, _)| k == "topic")
-            .map(|(_, v)| v.to_string());
-        let since: Option<i64> = url
-            .query_pairs()
-            .find(|(k, _)| k == "since")
-            .and_then(|(_, v)| if v == "all" { Some(0) } else { v.parse().ok() });
-
-        if let (Some(topic), Some(since_ts)) = (topic, since) {
-            if validate_topic(&topic).is_ok() {
+        if let (Some(topic), Some(since)) = (&topic, &since) {
+            if validate_topic(topic).is_ok() {
                 if let Ok(database) = self.env.d1("DB") {
+                    let replay = match since {
+                        db::Since::All => db::get_messages_since(&database, topic, 0).await,
+                        db::Since::Timestamp(ts) => {
+                            db::get_messages_since(&database, topic, *ts).await
+                        }
+                        db::Since::MessageId(_) => match cursor_row {
+                            Some((created_at, rowid)) => {
+                                db::get_messages_after_row(&database, topic, created_at, rowid)
+                                    .await
+                            }
+                            None => Ok((Vec::new(), false)),
+                        },
+                    };
                     // The WS replay shares the same 500-message cap as the JSON
-                    // poll (get_messages_since bounds both). The `truncated`
-                    // flag has no meaning over a socket; the page bootstraps
-                    // from the capped poll and then streams live.
-                    if let Ok((messages, _truncated)) =
-                        db::get_messages_since(&database, &topic, since_ts).await
-                    {
+                    // poll. `truncated` has no meaning over a socket; the page
+                    // bootstraps from the capped poll and then streams live.
+                    if let Ok((messages, _truncated)) = replay {
                         for message in messages {
                             let json = serde_json::to_string(&message)?;
                             // A failed send is harmless: broadcast cleanup will

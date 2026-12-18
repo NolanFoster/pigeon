@@ -90,8 +90,8 @@ message, one language.
 | Method | Path | Description |
 |--------|------|-------------|
 | `POST` | `/:topic` | Publish a message |
-| `GET` | `/:topic/json?since=<ts>` | Poll messages since Unix timestamp (`all` for all); capped at the newest 500 (or 1 MB), sets `X-Messages-Truncated: 1` when truncated |
-| `GET` | `/:topic/sse` | WebSocket stream of new messages |
+| `GET` | `/:topic/json?since=<cursor>` | Poll messages since a Unix timestamp or a message id (`all` for all); capped at the newest 500 (or 1 MB), sets `X-Messages-Truncated: 1` when truncated and `X-Last-Message-Id` to the last row's id |
+| `GET` | `/:topic/sse` | WebSocket stream; `?since=<id>` replays after that message id (exclusive, same-second siblings included), `?since=<ts>` after a timestamp, `all` for the newest 500 |
 | `GET` | `/:topic/messages/:id` | Fetch a single message |
 | `DELETE` | `/:topic/messages` | Delete all messages for a topic |
 | `DELETE` | `/:topic/messages/:id` | Delete a single message |
@@ -198,7 +198,10 @@ the comma-separated `MCP_ALLOWED_ORIGINS` var.
 - **Cursor.** Each message now has a per-topic `seq` that is never reused, and
   `read_messages` / `wait_for_messages` page by it. `since=<timestamp>` on
   `GET /:topic/json` has whole-second granularity and can skip a message posted
-  in the same second as your read. Agents post that fast, so use the cursor.
+  in the same second as your read. `since=<message id>` does not: it is
+  exclusive-by-id and returns every later row including a same-second sibling,
+  so a script can resume from the `X-Message-Id` its last publish (or poll)
+  returned without skipping. Agents post that fast, so use the cursor.
 - **Tasks are the UI's todos.** A task is a message tagged `todo`. It is done
   when a `todo,done` marker whose body is its id exists. That is exactly what
   the checkbox in the web app writes, so a task an agent completes is ticked in

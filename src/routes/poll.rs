@@ -13,27 +13,37 @@ pub async fn handle(_req: Request, ctx: RouteContext<Context>) -> Result<Respons
     validate_topic(topic)?;
 
     let url = _req.url()?;
-    let since: i64 = url
-        .query_pairs()
-        .find(|(k, _)| k == "since")
-        .and_then(|(_, v)| {
-            if v == "all" {
-                Some(0)
-            } else {
-                v.parse().ok()
-            }
-        })
-        .unwrap_or(0);
+    // `since` is either absent (newest 500), "all"/"0" (newest 500), a unix
+    // seconds timestamp (`created_at > ts`), or a message id (exclusive-by-id,
+    // inclusive of same-second siblings with a higher rowid). A non-numeric
+    // value that is not "all" is a message id and must not silently fall back
+    // to the cache dump.
+    let since = db::parse_since(
+        url.query_pairs()
+            .find(|(k, _)| k == "since")
+            .map(|(_, v)| v)
+            .as_deref(),
+    );
 
     let d1 = ctx.env.d1("DB")?;
-    let (mut messages, mut truncated) = db::get_messages_since(&d1, topic, since).await?;
+    let (mut messages, mut truncated) = match &since {
+        None | Some(db::Since::All) => db::get_messages_since(&d1, topic, 0).await?,
+        Some(db::Since::Timestamp(ts)) => db::get_messages_since(&d1, topic, *ts).await?,
+        Some(db::Since::MessageId(id)) => match db::get_messages_since_id(&d1, topic, id).await? {
+            Some(result) => result,
+            // Unknown id or wrong topic: fail closed. A typo must not return
+            // the cache and must not look like the client is caught up.
+            None => return Response::error("since invalid", 400),
+        },
+    };
 
     // Enforce the 1 MB JSON cap. For since=all the list is ascending after the
     // newest-batch selection, so drop from the FRONT (the oldest) to keep the
     // newest that fit; for a forward cursor drop from the END (the later ones)
     // so a cursor-holding client never skips.
+    let is_all = matches!(&since, None | Some(db::Since::All));
     while serde_json::to_vec(&messages)?.len() > MAX_JSON_BYTES && messages.len() > 1 {
-        if since == 0 {
+        if is_all {
             messages.remove(0);
         } else {
             messages.pop();
@@ -46,6 +56,19 @@ pub async fn handle(_req: Request, ctx: RouteContext<Context>) -> Result<Respons
     headers.set("Content-Type", "application/json")?;
     if truncated {
         headers.set("X-Messages-Truncated", "1")?;
+    }
+    // X-Last-Message-Id: the id a script resumes from on the next poll. On an
+    // empty result, echo the id cursor it asked for (so a fresh id stays a
+    // valid cursor); a timestamp/"all" poll with an empty body omits it.
+    let last_id = messages
+        .last()
+        .map(|m| m.id.clone())
+        .or_else(|| match &since {
+            Some(db::Since::MessageId(id)) => Some(id.clone()),
+            _ => None,
+        });
+    if let Some(id) = last_id {
+        headers.set("X-Last-Message-Id", &id)?;
     }
     Ok(Response::ok(json)?.with_headers(headers))
 }
