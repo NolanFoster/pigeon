@@ -45,6 +45,12 @@
           <label for="e2ee-passphrase" class="visually-hidden">Shared passphrase</label>
           <input type="password" id="e2ee-passphrase" class="e2ee-passphrase" placeholder="Shared passphrase" autocomplete="new-password" hidden>
         </div>
+        <div class="topic-backup-row">
+          <button type="button" id="backup-topics-btn" class="btn btn-tertiary" data-action="backup-topics" hidden>Save topics to a file</button>
+          <button type="button" id="restore-topics-btn" class="btn btn-tertiary" data-action="restore-topics">Restore topics from a file</button>
+          <label for="restore-topics-input" class="visually-hidden">Topics backup file</label>
+          <input type="file" id="restore-topics-input" accept="application/json,.json" hidden>
+        </div>
       </section>
 
       <section id="topics-section" class="topics" hidden aria-labelledby="topics-heading">

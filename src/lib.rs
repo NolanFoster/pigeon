@@ -86,6 +86,37 @@ fn serve_static(content: &str, content_type: &str) -> Result<Response> {
     serve_static_with_cache(content, content_type, "public, max-age=3600")
 }
 
+// Fingerprint of public/ (see build.rs). Changes with every deploy that
+// touches the app's own files.
+const BUILD_ID: &str = env!("PIGEON_BUILD_ID");
+
+fn build_etag() -> String {
+    format!("\"{}\"", BUILD_ID)
+}
+
+// The app's own files (the HTML shell, app.js, style.css, the crypto helpers,
+// the manifest) must never be served stale after a deploy: an hour-long
+// max-age kept old code in browsers until someone cleared site data. They are
+// revalidated on every load instead, and the ETag makes that a cheap 304 when
+// nothing changed.
+fn serve_app_file(req: &Request, content: &str, content_type: &str) -> Result<Response> {
+    let etag = build_etag();
+    let headers = Headers::new();
+    headers.set("Cache-Control", "no-cache")?;
+    headers.set("ETag", &etag)?;
+    apply_security_headers(&headers)?;
+    let matches = req
+        .headers()
+        .get("If-None-Match")?
+        .map(|v| v.split(',').any(|t| t.trim().trim_start_matches("W/") == etag))
+        .unwrap_or(false);
+    if matches {
+        return Ok(Response::empty()?.with_status(304).with_headers(headers));
+    }
+    headers.set("Content-Type", content_type)?;
+    Ok(Response::ok(content)?.with_headers(headers))
+}
+
 #[event(fetch, respond_with_errors)]
 async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     console_error_panic_hook::set_once();
@@ -98,20 +129,28 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         // it from a stale cache hides post-incident asset rotations from
         // already-warmed browsers. Everything else can be cached normally.
         "/" | "/index.html" => {
-            return serve_static_with_cache(INDEX_HTML, "text/html; charset=utf-8", "no-cache")
+            return serve_app_file(&req, INDEX_HTML, "text/html; charset=utf-8")
         }
-        "/app.js" => return serve_static(APP_JS, "application/javascript; charset=utf-8"),
-        "/crypto.js" => return serve_static(CRYPTO_JS, "application/javascript; charset=utf-8"),
-        "/keystore.js" => return serve_static(KEYSTORE_JS, "application/javascript; charset=utf-8"),
-        "/style.css" => return serve_static(STYLE_CSS, "text/css; charset=utf-8"),
+        "/app.js" => return serve_app_file(&req, APP_JS, "application/javascript; charset=utf-8"),
+        "/crypto.js" => {
+            return serve_app_file(&req, CRYPTO_JS, "application/javascript; charset=utf-8")
+        }
+        "/keystore.js" => {
+            return serve_app_file(&req, KEYSTORE_JS, "application/javascript; charset=utf-8")
+        }
+        "/style.css" => return serve_app_file(&req, STYLE_CSS, "text/css; charset=utf-8"),
         "/sw.js" => {
+            // The worker names its cache after the build, so every deploy
+            // changes sw.js byte-for-byte: the browser installs the new worker,
+            // which drops the old cache, instead of serving old files forever.
             let headers = Headers::new();
             headers.set("Content-Type", "application/javascript; charset=utf-8")?;
             headers.set("Service-Worker-Allowed", "/")?;
+            headers.set("Cache-Control", "no-cache")?;
             apply_security_headers(&headers)?;
-            return Ok(Response::ok(SW_JS)?.with_headers(headers));
+            return Ok(Response::ok(SW_JS.replace("__PIGEON_BUILD__", BUILD_ID))?.with_headers(headers));
         }
-        "/manifest.json" => return serve_static(MANIFEST_JSON, "application/json"),
+        "/manifest.json" => return serve_app_file(&req, MANIFEST_JSON, "application/json"),
         // The MCP board guides as installable Claude Code skills:
         // curl --create-dirs -o ~/.claude/skills/pigeon-message-board/SKILL.md <origin>/skills/pigeon-message-board/SKILL.md
         "/skills/pigeon-message-board/SKILL.md" => {

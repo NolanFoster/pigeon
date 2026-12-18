@@ -215,6 +215,8 @@ const connectionStatusEl = document.getElementById('connection-status');
 const unlockDialog = document.getElementById('unlock-dialog');
 const unlockForm = document.getElementById('unlock-form');
 const unlockPassphrase = document.getElementById('unlock-passphrase');
+const backupTopicsBtn = document.getElementById('backup-topics-btn');
+const restoreTopicsInput = document.getElementById('restore-topics-input');
 
 // Keep a bounded local copy of server history so subscribed topics remain
 // useful when the PWA starts without a network connection. Encrypted messages
@@ -520,6 +522,15 @@ document.addEventListener('click', (e) => {
     case 'connect-agent':
       connectAgentToActiveTopic();
       break;
+    case 'backup-topics':
+      backupTopics();
+      break;
+    case 'restore-topics':
+      if (restoreTopicsInput) {
+        restoreTopicsInput.value = '';
+        restoreTopicsInput.click();
+      }
+      break;
     default:
       break;
   }
@@ -701,7 +712,30 @@ async function init() {
   let pushStartup = Promise.resolve();
 
   if ('serviceWorker' in navigator) {
-    await navigator.serviceWorker.register('/sw.js');
+    // A deploy ships a new service worker (its cache is named after the
+    // build). When it takes over a page that was already running an older
+    // one, offer a reload instead of leaving old code on screen. The first
+    // install also fires controllerchange, but there was no controller yet.
+    const hadController = !!navigator.serviceWorker.controller;
+    let updateOffered = false;
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!hadController || updateOffered) return;
+      updateOffered = true;
+      showToast('A new version of Pigeon is ready.', {
+        actionLabel: 'Reload',
+        onAction: () => location.reload(),
+        duration: 0,
+      });
+    });
+
+    // updateViaCache 'none': update checks never read sw.js or its imports
+    // from the HTTP cache.
+    const registration = await navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' });
+    // An installed PWA can stay open for days; check for a deploy whenever it
+    // comes back to the foreground.
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') registration.update().catch(() => {});
+    });
 
     const reg = await navigator.serviceWorker.ready;
     const existing = await reg.pushManager.getSubscription();
@@ -865,20 +899,24 @@ async function subscribeToTopic(topic, opts) {
     if (opts && opts.e2ee) {
       state.topicMeta[topic] = { e2ee: true, salt: opts.salt, iter: opts.iter };
       saveTopicMeta();
-      await PigeonKeystore.putTopicKey(topic, {
-        passphrase: opts.passphrase,
-        salt: opts.salt,
-        iter: opts.iter,
-        e2ee: true,
-      });
-      await loadTopicKey(topic);
+      // A restored backup can carry an encrypted topic without its passphrase;
+      // the topic then shows locked and the existing Unlock flow asks for it.
+      if (opts.passphrase) {
+        await PigeonKeystore.putTopicKey(topic, {
+          passphrase: opts.passphrase,
+          salt: opts.salt,
+          iter: opts.iter,
+          e2ee: true,
+        });
+        await loadTopicKey(topic);
+      }
     }
 
     connectTopic(topic);
     if (state.pushEnabled && state.pushSubscription) {
       registerPushForTopic(topic, state.pushSubscription);
     }
-    selectTopic(topic);
+    if (!opts || opts.select !== false) selectTopic(topic);
     renderTopicTabs();
   } catch (err) {
     state.topics = state.topics.filter(t => t !== topic);
@@ -907,6 +945,139 @@ if (e2eeCheckbox) {
   };
   e2eeCheckbox.addEventListener('change', updateE2eeUi);
   updateE2eeUi();
+}
+
+// ---------------------------------------------------------------------------
+// Topic backup: save the topic list to a file and restore it after the
+// browser's site data was cleared (topics live in localStorage, passphrases in
+// IndexedDB, and clearing site data wipes both).
+// ---------------------------------------------------------------------------
+
+const TOPIC_BACKUP_KIND = 'pigeon-topics';
+const TOPIC_BACKUP_VERSION = 1;
+// PBKDF2 iteration bounds for a restored encrypted topic. A file can come from
+// anywhere, so an absurd count must not lock the tab up deriving a key.
+const MAX_RESTORE_ITERATIONS = 10_000_000;
+
+async function buildTopicBackup() {
+  const topics = [];
+  for (const name of state.topics) {
+    const meta = state.topicMeta[name];
+    if (meta && meta.e2ee) {
+      const entry = { name, e2ee: true, salt: meta.salt, iter: meta.iter };
+      const passphrase = await getTopicPassphrase(name);
+      if (passphrase) entry.passphrase = passphrase;
+      topics.push(entry);
+    } else {
+      topics.push({ name });
+    }
+  }
+  return {
+    kind: TOPIC_BACKUP_KIND,
+    version: TOPIC_BACKUP_VERSION,
+    exported_at: new Date().toISOString(),
+    topics,
+  };
+}
+
+async function backupTopics() {
+  if (state.topics.length === 0) return;
+  const backup = await buildTopicBackup();
+  const withKeys = backup.topics.filter(t => t.passphrase).length;
+  if (withKeys > 0) {
+    const ok = await confirmDialog({
+      title: 'Save topics to a file?',
+      body: `The file includes the passphrase for ${withKeys === 1 ? 'your encrypted topic' : `your ${withKeys} encrypted topics`}, so restoring it unlocks them again. Anyone who has the file can read those topics — keep it somewhere private.`,
+      confirmLabel: 'Save file',
+    });
+    if (!ok) return;
+  }
+
+  const blob = new Blob([JSON.stringify(backup, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = `pigeon-topics-${backup.exported_at.slice(0, 10)}.json`;
+  document.body.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  showToast(`Saved ${backup.topics.length} ${backup.topics.length === 1 ? 'topic' : 'topics'} to a file.`, { tone: 'success' });
+}
+
+// Validates a parsed backup file. Returns the list of topics to restore, or
+// throws an Error whose message is shown to the person.
+function parseTopicBackup(data) {
+  if (!data || typeof data !== 'object' || data.kind !== TOPIC_BACKUP_KIND || !Array.isArray(data.topics)) {
+    throw new Error("That file isn't a Pigeon topics backup.");
+  }
+  if (data.version !== TOPIC_BACKUP_VERSION) {
+    throw new Error('That backup was made by a newer version of Pigeon.');
+  }
+  const out = [];
+  const seen = new Set();
+  for (const t of data.topics) {
+    if (!t || typeof t !== 'object' || !isValidTopicName(t.name) || seen.has(t.name)) continue;
+    seen.add(t.name);
+    if (t.e2ee) {
+      const iter = t.iter;
+      if (typeof t.salt !== 'string' || !t.salt || t.salt.length > 512
+        || !Number.isInteger(iter) || iter < 1 || iter > MAX_RESTORE_ITERATIONS) continue;
+      const entry = { name: t.name, e2ee: true, salt: t.salt, iter };
+      if (typeof t.passphrase === 'string' && t.passphrase) entry.passphrase = t.passphrase;
+      out.push(entry);
+    } else {
+      out.push({ name: t.name });
+    }
+  }
+  return out;
+}
+
+async function restoreTopicsFromFile(file) {
+  let entries;
+  try {
+    entries = parseTopicBackup(JSON.parse(await file.text()));
+  } catch (err) {
+    toastError(err instanceof SyntaxError ? "That file isn't a Pigeon topics backup." : err.message);
+    return;
+  }
+
+  const hadActive = state.activeTopic;
+  let restored = 0;
+  let failed = 0;
+  let firstRestored = null;
+  for (const entry of entries) {
+    if (state.topics.includes(entry.name)) continue;
+    try {
+      await subscribeToTopic(entry.name, entry.e2ee
+        ? { e2ee: true, salt: entry.salt, iter: entry.iter, passphrase: entry.passphrase, select: false }
+        : { e2ee: false, select: false });
+      restored += 1;
+      if (!firstRestored) firstRestored = entry.name;
+    } catch {
+      // subscribeToTopic already rolled back and reported this one.
+      failed += 1;
+    }
+  }
+
+  if (!hadActive && firstRestored) selectTopic(firstRestored);
+  renderTopicTabs();
+
+  const skipped = entries.length - restored - failed;
+  if (restored === 0 && failed === 0) {
+    showToast(entries.length ? 'All the topics in that file are already here.' : 'That backup has no topics in it.');
+    return;
+  }
+  let message = `Restored ${restored} ${restored === 1 ? 'topic' : 'topics'}.`;
+  if (skipped > 0) message += ` ${skipped} ${skipped === 1 ? 'was' : 'were'} already here.`;
+  showToast(message, { tone: failed ? 'info' : 'success' });
+}
+
+if (restoreTopicsInput) {
+  restoreTopicsInput.addEventListener('change', () => {
+    const file = restoreTopicsInput.files && restoreTopicsInput.files[0];
+    if (file) restoreTopicsFromFile(file);
+  });
 }
 
 async function shareActiveTopic() {
@@ -1454,6 +1625,7 @@ function buildTopicTab(topic) {
 }
 
 function renderTopicTabs() {
+  if (backupTopicsBtn) backupTopicsBtn.hidden = state.topics.length === 0;
   if (state.topics.length === 0) {
     topicsSection.hidden = true;
     topicTabs.replaceChildren();

@@ -1,7 +1,16 @@
 /* global PigeonCrypto, PigeonKeystore */
 importScripts('/keystore.js', '/crypto.js');
 
-const CACHE_NAME = 'pigeon-v15';
+// The server fills in the build fingerprint (see build.rs), so every deploy
+// ships a byte-different worker under a new cache name. The browser installs
+// it on its next update check, and `activate` drops the old cache. Before
+// this, the name was bumped by hand and old files outlived deploys until site
+// data was cleared.
+const BUILD_ID = '__PIGEON_BUILD__';
+const CACHE_NAME = `pigeon-${BUILD_ID}`;
+// The app's own files. They are fetched network-first so a reload always runs
+// the deployed code; the cache is only the offline fallback.
+const APP_FILES = ['/', '/index.html', '/style.css', '/app.js', '/crypto.js', '/keystore.js', '/manifest.json'];
 // The editor bundle, its stylesheets and the icons were previously missing, so
 // an offline launch rendered without a compose box.
 const STATIC_ASSETS = [
@@ -23,8 +32,11 @@ const COPY_FRAGMENT_MAX_BYTES = 512;
 const GENERIC_ENCRYPTED_BODY = 'New encrypted message';
 
 self.addEventListener('install', (event) => {
+  // cache: 'reload' skips the HTTP cache, so a new worker never seeds its
+  // cache with a copy the browser kept from the previous deploy.
   event.waitUntil(
-    caches.open(CACHE_NAME).then((cache) => cache.addAll(STATIC_ASSETS))
+    caches.open(CACHE_NAME).then((cache) =>
+      cache.addAll(STATIC_ASSETS.map((url) => new Request(url, { cache: 'reload' }))))
   );
   self.skipWaiting();
 });
@@ -52,6 +64,26 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
+  if (url.origin !== self.location.origin) return;
+
+  // App files: network first (the server answers a 304 when nothing changed),
+  // cache only when offline. Stale-while-revalidate here is what used to show
+  // the previous version after a deploy.
+  if (APP_FILES.includes(url.pathname)) {
+    event.respondWith(
+      fetch(event.request).then((response) => {
+        if (response.ok) {
+          const clone = response.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(event.request, clone));
+        }
+        return response;
+      }).catch(() => caches.match(event.request).then((cached) => cached || Response.error()))
+    );
+    return;
+  }
+
+  // Pinned vendor bundles and images rarely change: serve from cache and
+  // refresh in the background.
   if (STATIC_ASSETS.includes(url.pathname)) {
     event.respondWith(
       caches.match(event.request).then((cached) => {

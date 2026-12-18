@@ -414,6 +414,19 @@ header h1 {
   margin-top: 0.75rem;
 }
 
+/* Save / restore the topic list (survives clearing the browser's site data). */
+.topic-backup-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  margin-top: 0.5rem;
+  margin-left: -0.75rem;
+}
+
+.topic-backup-row .btn-tertiary {
+  font-size: 0.85rem;
+}
+
 .e2ee-label {
   display: inline-flex;
   align-items: center;
