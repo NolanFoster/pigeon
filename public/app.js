@@ -2571,6 +2571,8 @@ function buildFilterRow(uniqueTags) {
   return row;
 }
 
+let filterRowActiveSig = '';
+
 // The filter row sits in the header beside the topic menu, not in the list.
 // Focus on a chip that gets rebuilt moves to its replacement.
 function setFilterRow(row) {
@@ -2580,8 +2582,13 @@ function setFilterRow(row) {
   const scroll = current ? current.querySelector('.tags-chips-container')?.scrollLeft || 0 : 0;
   tagFilterSlot.replaceChildren(...(row ? [row] : []));
   if (!row) return;
+  // Selected tags and Clear move to the front, so after a selection change
+  // start the strip at the front where they are; otherwise keep the place.
+  const activeSig = getActiveFilterTags().join('\n');
+  const selectionChanged = activeSig !== filterRowActiveSig;
+  filterRowActiveSig = activeSig;
   const strip = row.querySelector('.tags-chips-container');
-  if (strip) strip.scrollLeft = scroll;
+  if (strip) strip.scrollLeft = selectionChanged ? 0 : scroll;
   if (focused) {
     const sel = focused.dataset.tag
       ? `[data-tag="${cssValue(focused.dataset.tag)}"]`

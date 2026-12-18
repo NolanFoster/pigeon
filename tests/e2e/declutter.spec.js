@@ -46,6 +46,15 @@ test('phone: messages start near the top with many topics and tags', async ({ br
   const rowBox = await page.locator('.tags-chips-container').boundingBox();
   expect(rowBox.height).toBeLessThan(60);
 
+  // Picking a tag from the far end of the strip brings it, and Clear, into view.
+  const strip = page.locator('.tags-chips-container');
+  await strip.evaluate(el => { el.scrollLeft = el.scrollWidth; });
+  await chips.last().click();
+  await expect(page.locator('.clear-filter-btn')).toBeInViewport();
+  expect(await page.locator('.tags-chips-container').evaluate(el => el.scrollLeft)).toBe(0);
+  await page.locator('.clear-filter-btn').click();
+  await expect(page.locator('.message-card')).toHaveCount(6);
+
   // Topic chips stay on one line too.
   const tabsBox = await page.locator('.topics-bar').boundingBox();
   expect(tabsBox.height).toBeLessThan(60);
