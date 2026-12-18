@@ -82,3 +82,56 @@ jobs:
           path: screenshots/
           if-no-files-found: ignore
           retention-days: 14
+
+  # Puts the screenshots where a pull request description can show them: the
+  # pr-screenshots branch, under pr-<number>/. Only for branches in this repo,
+  # since a fork's pull request gets a read-only token.
+  publish-screenshots:
+    needs: playwright
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download screenshots
+        uses: actions/download-artifact@v4
+        with:
+          name: screenshots
+          path: shots
+
+      - name: Commit to the pr-screenshots branch
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          REPO: ${{ github.repository }}
+          TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git init -q pub && cd pub
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add origin "https://x-access-token:${TOKEN}@github.com/${REPO}.git"
+          pushed=""
+          for attempt in 1 2 3; do
+            if git fetch -q --depth 1 origin pr-screenshots; then
+              git checkout -q -B pr-screenshots FETCH_HEAD
+            else
+              git checkout -q --orphan pr-screenshots
+            fi
+            rm -rf "pr-${PR}" && mkdir -p "pr-${PR}"
+            cp ../shots/*.png "pr-${PR}/"
+            git add -A
+            git diff --cached --quiet && exit 0
+            git commit -q -m "Screenshots for #${PR} at ${SHA:0:7}"
+            if git push -q origin pr-screenshots; then pushed=1; break; fi
+            sleep $((attempt * 5))
+          done
+          [ -n "$pushed" ] || { echo "Couldn't push the screenshots"; exit 1; }
+          {
+            echo "### Screenshots"
+            for f in "pr-${PR}"/*.png; do
+              echo "![${f##*/}](https://github.com/${REPO}/blob/$(git rev-parse HEAD)/${f}?raw=true)"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
