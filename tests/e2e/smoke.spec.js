@@ -674,9 +674,11 @@ test('the composer tucks behind the bottom-right plus button and opens as a bott
   await expect(fab).toBeFocused();
   await expect(fab).not.toHaveClass(/has-draft/);
 
-  // The curl examples are out of the main scroll flow: collapsed by default,
-  // expandable on demand.
-  const usage = page.locator('details.usage');
+  // The curl examples live in Settings, collapsed by default and expandable
+  // on demand.
+  await expect(page.locator('details.usage')).toBeHidden();
+  await page.locator('#settings-btn').click();
+  const usage = page.locator('#settings-dialog details.usage');
   await expect(usage).toHaveCount(1);
   await expect(usage).not.toHaveAttribute('open', '');
   await usage.locator('summary.usage-summary').click();

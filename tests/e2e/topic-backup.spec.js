@@ -14,9 +14,16 @@ test('topics saved to a file come back after the browser is cleared', async ({ b
   const page = await first.newPage();
   await page.goto(baseURL);
 
-  // Nothing to save yet; restore is always offered.
+  // Save and restore live in Settings. Nothing to save yet; restore is always
+  // offered.
+  await expect(page.locator('#restore-topics-btn')).toBeHidden();
+  await page.locator('#settings-btn').click();
+  await expect(page.locator('#settings-dialog')).toBeVisible();
   await expect(page.locator('#backup-topics-btn')).toBeHidden();
   await expect(page.locator('#restore-topics-btn')).toBeVisible();
+  await page.locator('#settings-close-btn').click();
+  await expect(page.locator('#settings-dialog')).toBeHidden();
+  await expect(page.locator('#settings-btn')).toBeFocused();
 
   await page.locator('#topic-input').fill(plain);
   await page.locator('#subscribe-btn').click();
@@ -31,6 +38,7 @@ test('topics saved to a file come back after the browser is cleared', async ({ b
   const metaBefore = await page.evaluate((t) => JSON.parse(localStorage.getItem('pigeon_topic_meta'))[t], secret);
 
   // The file carries the passphrase, so saving asks first.
+  await page.locator('#settings-btn').click();
   await page.locator('#backup-topics-btn').click();
   await expect(page.locator('#app-dialog')).toBeVisible();
   await expect(page.locator('#app-dialog-body')).toContainText('passphrase');
@@ -54,12 +62,16 @@ test('topics saved to a file come back after the browser is cleared', async ({ b
   await fresh.goto(baseURL);
   await expect(fresh.locator('#topics-section')).toBeHidden();
 
+  await fresh.locator('#settings-btn').click();
   await fresh.locator('#restore-topics-input').setInputFiles(file);
   await expect(fresh.locator('.toast', { hasText: 'Restored 2 topics.' })).toBeVisible();
+  // Settings close so the restored topics are in view.
+  await expect(fresh.locator('#settings-dialog')).toBeHidden();
   const tabs = fresh.locator('.topic-tab');
   await expect(tabs).toHaveCount(2);
   await expect(tabs.nth(0)).toContainText(plain);
   await expect(tabs.nth(1)).toContainText(secret);
+  await fresh.locator('#settings-btn').click();
   await expect(fresh.locator('#backup-topics-btn')).toBeVisible();
 
   const restored = await fresh.evaluate(async (t) => {
@@ -71,15 +83,20 @@ test('topics saved to a file come back after the browser is cleared', async ({ b
   expect(restored.meta).toMatchObject({ e2ee: true, salt: metaBefore.salt, iter: metaBefore.iter });
   expect(restored.passphrase).toBe(passphrase);
 
-  // Restoring the same file again adds nothing.
+  // Restoring the same file again adds nothing, and the message shows above
+  // Settings rather than behind it.
   await fresh.locator('#restore-topics-input').setInputFiles(file);
-  await expect(fresh.locator('.toast', { hasText: 'already here' })).toBeVisible();
+  const toast = fresh.locator('#settings-dialog .toast', { hasText: 'already here' });
+  await expect(toast).toBeVisible();
+  await toast.locator('.toast-close').click();
+  await expect(toast).toHaveCount(0);
   await expect(tabs).toHaveCount(2);
   await second.close();
 });
 
 test('a file that is not a backup is refused', async ({ page }) => {
   await page.goto('/');
+  await page.locator('#settings-btn').click();
   await page.locator('#restore-topics-input').setInputFiles({
     name: 'notes.json',
     mimeType: 'application/json',
@@ -87,6 +104,33 @@ test('a file that is not a backup is refused', async ({ page }) => {
   });
   await expect(page.locator('.toast-error', { hasText: "isn't a Pigeon topics backup" })).toBeVisible();
   await expect(page.locator('#topics-section')).toBeHidden();
+});
+
+test('settings hold the extra options and close from the backdrop', async ({ page }) => {
+  await page.goto('/');
+  // The main screen keeps only what you use every time.
+  for (const id of ['#enable-push-btn', '#restore-topics-btn']) {
+    await expect(page.locator(id)).toBeHidden();
+  }
+  await expect(page.locator('details.usage')).toBeHidden();
+
+  await page.locator('#settings-btn').click();
+  const dialog = page.locator('#settings-dialog');
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator('#enable-push-btn')).toBeVisible();
+  await expect(dialog.locator('#restore-topics-btn')).toBeVisible();
+  await expect(dialog.locator('details.usage')).toBeVisible();
+
+  // Escape closes it.
+  await page.keyboard.press('Escape');
+  await expect(dialog).toBeHidden();
+
+  // So does a click outside the panel, on a wide screen.
+  await page.setViewportSize({ width: 1000, height: 800 });
+  await page.locator('#settings-btn').click();
+  await expect(dialog).toBeVisible();
+  await page.mouse.click(5, 5);
+  await expect(dialog).toBeHidden();
 });
 
 test('app files revalidate on every load and the service worker changes with each build', async ({ request }) => {

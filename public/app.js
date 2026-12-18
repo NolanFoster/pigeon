@@ -215,6 +215,8 @@ const connectionStatusEl = document.getElementById('connection-status');
 const unlockDialog = document.getElementById('unlock-dialog');
 const unlockForm = document.getElementById('unlock-form');
 const unlockPassphrase = document.getElementById('unlock-passphrase');
+const settingsDialog = document.getElementById('settings-dialog');
+const settingsBtn = document.getElementById('settings-btn');
 const backupTopicsBtn = document.getElementById('backup-topics-btn');
 const restoreTopicsInput = document.getElementById('restore-topics-input');
 
@@ -280,6 +282,27 @@ function announce(text) {
   setTimeout(() => line.remove(), 5000);
 }
 
+// A modal <dialog> sits in the top layer and makes the rest of the page
+// inert, so a toast in <body> would be hidden behind Settings (and its buttons
+// unclickable). Keep the toast stack inside whichever modal is on top.
+function topModalDialog() {
+  const open = [...document.querySelectorAll('dialog[open]')].filter((d) => {
+    try { return d.matches(':modal'); } catch { return false; }
+  });
+  return open.length ? open[open.length - 1] : null;
+}
+
+function placeToastRegion() {
+  if (!toastRegion) return;
+  const host = topModalDialog() || document.body;
+  if (toastRegion.parentElement !== host) host.appendChild(toastRegion);
+}
+
+// `close` doesn't bubble, so listen in the capture phase.
+document.addEventListener('close', (e) => {
+  if (e.target instanceof HTMLDialogElement) placeToastRegion();
+}, true);
+
 // Snackbar. Errors take role="alert" so they interrupt; everything else is a
 // polite status. Returns a dismiss function so callers can retract a toast
 // early (e.g. an undo window that closed).
@@ -324,6 +347,7 @@ function showToast(message, opts = {}) {
   close.addEventListener('click', dismiss);
   toast.appendChild(close);
 
+  placeToastRegion();
   toastRegion.appendChild(toast);
   if (duration > 0) timer = setTimeout(dismiss, duration);
   return dismiss;
@@ -521,6 +545,12 @@ document.addEventListener('click', (e) => {
       break;
     case 'connect-agent':
       connectAgentToActiveTopic();
+      break;
+    case 'open-settings':
+      openSettings();
+      break;
+    case 'close-settings':
+      if (settingsDialog && settingsDialog.open) settingsDialog.close();
       break;
     case 'backup-topics':
       backupTopics();
@@ -952,6 +982,28 @@ if (e2eeCheckbox) {
   updateE2eeUi();
 }
 
+// Settings: push notifications, topic backup and the curl examples, kept off
+// the main screen.
+function openSettings() {
+  if (!settingsDialog || typeof settingsDialog.showModal !== 'function') return;
+  if (settingsDialog.open) return;
+  settingsDialog.showModal();
+}
+
+if (settingsDialog) {
+  settingsDialog.addEventListener('close', () => {
+    if (settingsBtn) settingsBtn.focus();
+  });
+  // A click on the backdrop (outside the panel) closes it. The dialog's own
+  // padding is also the dialog element, so compare against its box.
+  settingsDialog.addEventListener('click', (e) => {
+    if (e.target !== settingsDialog) return;
+    const r = settingsDialog.getBoundingClientRect();
+    const inside = e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom;
+    if (!inside) settingsDialog.close();
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Topic backup: save the topic list to a file and restore it after the
 // browser's site data was cleared (topics live in localStorage, passphrases in
@@ -1067,6 +1119,8 @@ async function restoreTopicsFromFile(file) {
 
   if (!hadActive && firstRestored) selectTopic(firstRestored);
   renderTopicTabs();
+  // Show the restored topics rather than leaving them behind Settings.
+  if (restored > 0 && settingsDialog && settingsDialog.open) settingsDialog.close();
 
   const skipped = entries.length - restored - failed;
   if (restored === 0 && failed === 0) {

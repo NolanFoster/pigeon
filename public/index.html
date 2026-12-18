@@ -24,6 +24,12 @@
     <header>
       <h1><img src="/logo.png" alt="" class="logo"> Pigeon</h1>
       <p class="subtitle">Push notifications, simple as HTTP</p>
+      <button type="button" id="settings-btn" class="settings-btn" data-action="open-settings" aria-label="Settings" title="Settings" aria-haspopup="dialog" aria-controls="settings-dialog">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        </svg>
+      </button>
     </header>
 
     <main id="main" tabindex="-1">
@@ -45,12 +51,6 @@
           <label for="e2ee-passphrase" class="visually-hidden">Shared passphrase</label>
           <input type="password" id="e2ee-passphrase" class="e2ee-passphrase" placeholder="Shared passphrase" autocomplete="new-password" hidden>
         </div>
-        <div class="topic-backup-row">
-          <button type="button" id="backup-topics-btn" class="btn btn-tertiary" data-action="backup-topics" hidden>Save topics to a file</button>
-          <button type="button" id="restore-topics-btn" class="btn btn-tertiary" data-action="restore-topics">Restore topics from a file</button>
-          <label for="restore-topics-input" class="visually-hidden">Topics backup file</label>
-          <input type="file" id="restore-topics-input" accept="application/json,.json" hidden>
-        </div>
       </section>
 
       <section id="topics-section" class="topics" hidden aria-labelledby="topics-heading">
@@ -58,10 +58,8 @@
           <h2 id="topics-heading">Subscribed Topics</h2>
           <div class="topics-header-actions">
             <p id="connection-status" class="connection-status" hidden></p>
-            <button id="enable-push-btn" class="btn btn-secondary push-btn">Enable Push Notifications</button>
           </div>
         </div>
-        <p id="push-hint" class="field-hint" hidden></p>
         <nav aria-label="Subscribed topics">
           <div id="topic-tabs" class="topic-tabs" role="tablist" aria-label="Subscribed topics"></div>
         </nav>
@@ -127,17 +125,6 @@
         </button>
       </section>
 
-      <details class="usage" id="usage-details">
-        <summary class="usage-summary">Send a message (curl examples)</summary>
-        <div class="usage-body">
-          <div class="code-wrapper"><button class="code-copy-btn" data-action="copy-code">Copy</button><pre><code>curl -d "Hello!" https://your-worker.dev/mytopic</code></pre></div>
-          <p>With title and priority:</p>
-          <div class="code-wrapper"><button class="code-copy-btn" data-action="copy-code">Copy</button><pre><code>curl -H "X-Title: Alert" -H "X-Priority: 5" \
-     -d "Server is down!" https://your-worker.dev/mytopic</code></pre></div>
-          <p>As a todo (renders with a checkbox; check it in the UI to mark complete):</p>
-          <div class="code-wrapper"><button class="code-copy-btn" data-action="copy-code">Copy</button><pre><code>curl -H "X-Tags: todo" -d "Buy milk" https://your-worker.dev/groceries</code></pre></div>
-        </div>
-      </details>
     </main>
   </div>
 
@@ -145,6 +132,49 @@
   <div id="live-region" class="visually-hidden" aria-live="polite" aria-atomic="false"></div>
   <!-- Snackbar/toast stack. Individual toasts carry their own role. -->
   <div id="toast-region" class="toast-region"></div>
+
+  <dialog id="settings-dialog" class="app-dialog settings-dialog" aria-labelledby="settings-dialog-title">
+    <div class="settings-header">
+      <h2 id="settings-dialog-title" class="app-dialog-title">Settings</h2>
+      <button type="button" id="settings-close-btn" class="compose-close-btn" data-action="close-settings" aria-label="Close settings" title="Close settings">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <line x1="18" y1="6" x2="6" y2="18"></line>
+          <line x1="6" y1="6" x2="18" y2="18"></line>
+        </svg>
+      </button>
+    </div>
+
+    <section class="settings-section" aria-labelledby="settings-push-heading">
+      <h3 id="settings-push-heading" class="settings-section-title">Notifications</h3>
+      <button id="enable-push-btn" class="btn btn-secondary push-btn">Enable Push Notifications</button>
+      <p id="push-hint" class="field-hint" hidden></p>
+    </section>
+
+    <section class="settings-section" aria-labelledby="settings-backup-heading">
+      <h3 id="settings-backup-heading" class="settings-section-title">Back up your topics</h3>
+      <p class="field-hint">Topics are kept in this browser, so clearing its data removes them. Save them to a file, then restore that file after clearing.</p>
+      <div class="topic-backup-row">
+        <button type="button" id="backup-topics-btn" class="btn btn-secondary" data-action="backup-topics" hidden>Save topics to a file</button>
+        <button type="button" id="restore-topics-btn" class="btn btn-secondary" data-action="restore-topics">Restore topics from a file</button>
+        <label for="restore-topics-input" class="visually-hidden">Topics backup file</label>
+        <input type="file" id="restore-topics-input" accept="application/json,.json" hidden>
+      </div>
+    </section>
+
+    <section class="settings-section" aria-label="Send a message">
+          <details class="usage" id="usage-details">
+            <summary class="usage-summary">Send a message (curl examples)</summary>
+            <div class="usage-body">
+              <div class="code-wrapper"><button class="code-copy-btn" data-action="copy-code">Copy</button><pre><code>curl -d "Hello!" https://your-worker.dev/mytopic</code></pre></div>
+              <p>With title and priority:</p>
+              <div class="code-wrapper"><button class="code-copy-btn" data-action="copy-code">Copy</button><pre><code>curl -H "X-Title: Alert" -H "X-Priority: 5" \
+         -d "Server is down!" https://your-worker.dev/mytopic</code></pre></div>
+              <p>As a todo (renders with a checkbox; check it in the UI to mark complete):</p>
+              <div class="code-wrapper"><button class="code-copy-btn" data-action="copy-code">Copy</button><pre><code>curl -H "X-Tags: todo" -d "Buy milk" https://your-worker.dev/groceries</code></pre></div>
+            </div>
+          </details>
+    </section>
+  </dialog>
 
   <dialog id="app-dialog" class="app-dialog" aria-labelledby="app-dialog-title">
     <h2 id="app-dialog-title" class="app-dialog-title"></h2>
