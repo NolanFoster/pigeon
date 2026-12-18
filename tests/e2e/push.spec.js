@@ -72,6 +72,14 @@ async function stubVapidKey(page) {
   }));
 }
 
+// Push lives in the Settings dialog.
+async function openSettings(page) {
+  if (!(await page.locator('#settings-dialog').evaluate(d => d.open))) {
+    await page.locator('#settings-btn').click();
+  }
+  await expect(page.locator('#settings-dialog')).toBeVisible();
+}
+
 async function subscribeTopic(page, topic) {
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
@@ -87,6 +95,7 @@ test('push can be turned back off, and stays off across reloads', async ({ page 
   await page.goto('/');
   await subscribeTopic(page, topic);
 
+  await openSettings(page);
   const btn = page.locator('#enable-push-btn');
   await btn.click();
   await expect(btn).toHaveText('Disable Push Notifications');
@@ -94,6 +103,7 @@ test('push can be turned back off, and stays off across reloads', async ({ page 
 
   // Intent survives a reload in both directions — on…
   await page.reload();
+  await openSettings(page);
   await expect(btn).toHaveText('Disable Push Notifications');
 
   // The button used to become a disabled "Push Enabled" chip with no way back.
@@ -108,6 +118,7 @@ test('push can be turned back off, and stays off across reloads', async ({ page 
 
   // …and off.
   await page.reload();
+  await openSettings(page);
   await expect(btn).toHaveText('Enable Push Notifications');
   expect(await page.evaluate(() => localStorage.getItem('pigeon_push_enabled'))).toBe('0');
 });
@@ -130,6 +141,7 @@ test('a leftover subscription does not silently re-enable push on load', async (
   const calls = trackPushRequests(page);
   await page.reload();
 
+  await openSettings(page);
   const btn = page.locator('#enable-push-btn');
   await expect(btn).toHaveText('Enable Push Notifications');
   await expect.poll(() => calls).toContain('DELETE /push/subscribe');
@@ -145,8 +157,10 @@ test('unsubscribing a topic clears its push registration on the server', async (
 
   await page.goto('/');
   await subscribeTopic(page, topic);
+  await openSettings(page);
   await page.locator('#enable-push-btn').click();
   await expect(page.locator('#enable-push-btn')).toHaveText('Disable Push Notifications');
+  await page.locator('#settings-close-btn').click();
 
   await page.locator('.topic-tab .remove').click();
   await expect(page.locator('.topic-tab')).toHaveCount(0);
@@ -162,6 +176,7 @@ test('a disable the server never acknowledged is retried on the next load', asyn
 
   await page.goto('/');
   await subscribeTopic(page, topic);
+  await openSettings(page);
   const btn = page.locator('#enable-push-btn');
   await btn.click();
   await expect(btn).toHaveText('Disable Push Notifications');
@@ -186,5 +201,6 @@ test('a disable the server never acknowledged is retried on the next load', asyn
   await expect.poll(() =>
     page.evaluate(() => JSON.parse(localStorage.getItem('pigeon_push_pending_unsub') || '[]').length))
     .toBe(0);
+  await openSettings(page);
   await expect(page.locator('#push-hint')).not.toContainText('Still clearing it on the server');
 });
