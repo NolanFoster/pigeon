@@ -18,6 +18,10 @@ const state = {
   offlineHistory: new Map(),
   connectingTopics: new Set(),
   eventSources: {},   // topic -> { ws, heartbeatId }
+  // message ids (keyed `topic|id`) whose replay cursor the server 400'd —
+  // e.g. the topic was cleared elsewhere. Reconnecting with the same id would
+  // 400 forever; fall back to a full bootstrap instead.
+  rejectedCursors: new Set(),
   unreadCounts: {},
   pushEnabled: false,
   pushSubscription: null,
@@ -1258,6 +1262,22 @@ async function connectAgentToActiveTopic() {
   }
 }
 
+// The newest message id a topic has already rendered, or null when empty. It
+// is the resume cursor a reconnect passes as `since=<id>` so the server replays
+// only the gap (including a same-second sibling), not the whole topic.
+function lastMessageId(topic) {
+  const msgs = state.messages[topic] || [];
+  if (!msgs.length) return null;
+  let newest = msgs[0];
+  for (const m of msgs) {
+    if (m.created_at > newest.created_at
+        || (m.created_at === newest.created_at && (m.seq || 0) > (newest.seq || 0))) {
+      newest = m;
+    }
+  }
+  return newest.id;
+}
+
 // Connect WebSocket for a topic
 async function connectTopic(topic) {
   if (state.eventSources[topic] || state.connectingTopics.has(topic)) return;
@@ -1268,9 +1288,19 @@ async function connectTopic(topic) {
   const cachedMessages = getCachedMessages(topic);
 
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  // Resume from the newest message this client already rendered, so a dropped
+  // socket replays only the gap. A cursor the server already rejected (topic
+  // cleared elsewhere) falls back to a full bootstrap instead of looping.
+  let resumeId = lastMessageId(topic);
+  if (resumeId && state.rejectedCursors.has(`${topic}|${resumeId}`)) {
+    resumeId = null;
+  }
+  const wsUrl = resumeId
+    ? `${proto}//${location.host}/${topic}/sse?since=${encodeURIComponent(resumeId)}`
+    : `${proto}//${location.host}/${topic}/sse`;
   let ws;
   try {
-    ws = new WebSocket(`${proto}//${location.host}/${topic}/sse?since=all`);
+    ws = new WebSocket(wsUrl);
   } catch (err) {
     state.connectingTopics.delete(topic);
     setOfflineHistoryNotice(topic, (state.messages[topic] || []).length
@@ -1288,15 +1318,35 @@ async function connectTopic(topic) {
   ws.onopen = async () => {
     renderConnectionStatus();
     try {
-      // since=all now returns the newest 500 messages (server caps the replay);
-      // X-Messages-Truncated is intentionally ignored here — the open PWA
-      // stays current via the live WebSocket.
-      const res = await fetch(`/${topic}/json?since=all`);
+      // First connect bootstraps from the newest 500 (`since=all`); a
+      // reconnect resumes from the newest id it already rendered, so only the
+      // gap (including a same-second sibling) is fetched. X-Messages-Truncated
+      // is intentionally ignored here — the open PWA stays current via the
+      // live WebSocket.
+      let res = await fetch(resumeId
+        ? `/${topic}/json?since=${encodeURIComponent(resumeId)}`
+        : `/${topic}/json?since=all`);
+      if (resumeId && res.status === 400) {
+        // The id was pruned (topic cleared or the message replaced). Remember
+        // it so the socket reconnect stops retrying the same bad cursor, then
+        // fall back to a full bootstrap.
+        state.rejectedCursors.add(`${topic}|${resumeId}`);
+        resumeId = null;
+        res = await fetch(`/${topic}/json?since=all`);
+      }
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const msgs = await res.json();
       const reversed = msgs.reverse();
       await Promise.all(reversed.map(m => tryDecryptMessage(topic, m)));
-      state.messages[topic] = reversed;
+      if (resumeId) {
+        // Reconnect: merge the gap into what we already have, idempotent on id
+        // so a replayed id does not render a second card or bump unread.
+        for (const m of reversed) {
+          if (!state.messages[topic].some(x => x.id === m.id)) insertByAge(topic, m);
+        }
+      } else {
+        state.messages[topic] = reversed;
+      }
       await cacheTopicMessages(topic);
       setOfflineHistoryNotice(topic);
       // History isn't "new" — don't animate it in.
@@ -1443,10 +1493,25 @@ async function connectTopic(topic) {
     }
   };
 
-  const reconnect = () => {
+  const reconnect = async () => {
     clearInterval(heartbeatId);
     delete state.eventSources[topic];
     renderConnectionStatus();
+    // If the socket failed because the resume cursor is no longer known to the
+    // server (the WebSocket upgrade gets a 400 before it opens, which the page
+    // cannot read), probe the cursor once. On a 400 stop reusing it so the next
+    // attempt bootstraps instead of looping forever.
+    if (resumeId) {
+      try {
+        const probe = await Promise.race([
+          fetch(`/${topic}/json?since=${encodeURIComponent(resumeId)}`),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('probe timeout')), 2000)),
+        ]);
+        if (probe.status === 400) state.rejectedCursors.add(`${topic}|${resumeId}`);
+      } catch (_) {
+        // Network or timeout: keep the cursor and retry.
+      }
+    }
     setTimeout(() => {
       if (state.topics.includes(topic)) connectTopic(topic);
     }, 3000);

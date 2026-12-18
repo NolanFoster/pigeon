@@ -257,6 +257,104 @@ pub async fn get_messages_since(
     }
 }
 
+/// How the `since` query parameter selects where a replay/poll starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Since {
+    /// The newest 500 messages, ascending (the `since=0` / `all` path).
+    All,
+    /// A unix-seconds timestamp: everything with `created_at > t`.
+    Timestamp(i64),
+    /// A message id: everything after that row in `(created_at, rowid)` order.
+    MessageId(String),
+}
+
+/// Parse the `since` query parameter. `None` when the parameter is absent —
+/// the caller decides what "absent" means (the JSON poll treats it as `all`;
+/// the WebSocket attaches with no replay). `all` and the historical `0`
+/// sentinel are `All`; a value that parses as an integer is a `Timestamp`;
+/// anything else is a `MessageId` (the caller resolves it and returns 400
+/// `since invalid` when it is unknown).
+pub fn parse_since(since: Option<&str>) -> Option<Since> {
+    let since = since?;
+    if since == "all" || since == "0" {
+        return Some(Since::All);
+    }
+    match since.parse::<i64>() {
+        Ok(ts) => Some(Since::Timestamp(ts)),
+        Err(_) => Some(Since::MessageId(since.to_string())),
+    }
+}
+
+/// The `(created_at, rowid)` of the message with `id` on `topic`, if it
+/// exists. These are the tiebreak pair that orders a same-second sibling
+/// strictly after its cursor row. `None` means the id is unknown on this topic
+/// (the caller returns 400 `since invalid`).
+pub async fn resolve_cursor(
+    db: &D1Database,
+    topic: &str,
+    id: &str,
+) -> Result<Option<(i64, i64)>> {
+    #[derive(serde::Deserialize)]
+    struct CursorRow {
+        created_at: i64,
+        rowid: i64,
+    }
+    let row = db
+        .prepare("SELECT created_at, rowid FROM messages WHERE topic = ?1 AND id = ?2 LIMIT 1")
+        .bind(&[JsValue::from_str(topic), JsValue::from_str(id)])?
+        .first::<CursorRow>(None)
+        .await?;
+    Ok(row.map(|r| (r.created_at, r.rowid)))
+}
+
+/// Messages strictly after the `(created_at, rowid)` cursor on the topic,
+/// ascending, capped at 500. The cursor row itself is excluded; a row with the
+/// same `created_at` but a higher `rowid` (a same-second sibling) is included.
+pub async fn get_messages_after_row(
+    db: &D1Database,
+    topic: &str,
+    created_at: i64,
+    rowid: i64,
+) -> Result<(Vec<Message>, bool)> {
+    let stmt = db.prepare(&format!(
+        "SELECT {MESSAGE_COLUMNS} FROM messages
+         WHERE topic = ?1 AND (created_at > ?2 OR (created_at = ?2 AND rowid > ?3))
+         ORDER BY created_at ASC, rowid ASC LIMIT 501"
+    ));
+    let result = stmt
+        .bind(&[
+            JsValue::from_str(topic),
+            JsValue::from(created_at as f64),
+            JsValue::from(rowid as f64),
+        ])?
+        .all()
+        .await?;
+    let rows: Vec<MessageRow> = result.results()?;
+    let truncated = rows.len() > REPLAY_MAX;
+    let messages: Vec<Message> = rows
+        .into_iter()
+        .take(REPLAY_MAX)
+        .map(|r| r.into())
+        .collect();
+    Ok((messages, truncated))
+}
+
+/// Fetch messages for a topic after the message with `id` (exclusive-by-id,
+/// inclusive of same-second siblings with a higher `rowid`). `None` when the
+/// id is unknown on the topic — the caller returns 400 `since invalid`.
+pub async fn get_messages_since_id(
+    db: &D1Database,
+    topic: &str,
+    id: &str,
+) -> Result<Option<(Vec<Message>, bool)>> {
+    match resolve_cursor(db, topic, id).await? {
+        Some((created_at, rowid)) => {
+            get_messages_after_row(db, topic, created_at, rowid).await.map(Some)
+        }
+        None => Ok(None),
+    }
+}
+
 // SQL fragment: true when the normalized `tags` column of `alias` contains
 // `tag` exactly. `tag` is always a constant from this file, never input.
 fn has_tag(alias: &str, tag: &str) -> String {
