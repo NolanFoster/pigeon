@@ -71,6 +71,10 @@ test('phone: messages start near the top with many topics and tags', async ({ br
   await expect(page.locator('#topic-menu')).toBeHidden();
   await expect(page.locator('#topic-menu-btn')).toBeFocused();
 
+  // The compose button shows a message bubble, not a second +.
+  await expect(page.locator('#compose-fab svg path')).toHaveCount(1);
+  await expect(page.locator('#compose-fab svg line')).toHaveCount(2);
+
   // + opens the form under the topic row; Escape folds it again.
   await page.locator('#add-topic-btn').click();
   await expect(page.locator('#topic-input')).toBeFocused();

@@ -2636,7 +2636,7 @@ function buildEmptyState(kind, topic) {
     wrap.append(title, hint);
   } else {
     title.textContent = 'Listening for messages';
-    hint.textContent = 'Tap + to compose a message or send one via HTTP:';
+    hint.textContent = 'Tap the message button to write one, or send one via HTTP:';
     const cmd = document.createElement('code');
     cmd.className = 'empty-state-cmd';
     cmd.textContent = `curl -d "Hello!" ${location.origin}/${topic}`;
