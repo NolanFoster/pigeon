@@ -1484,10 +1484,14 @@ button.msg-reply-ref:focus-visible {
   }
 }
 
-.tag-chip:hover {
-  background: var(--color-primary);
-  color: var(--color-bg);
-  transform: translateY(-1px);
+/* Hover only where there is a real pointer: on a phone a tapped chip keeps
+   :hover and would look selected. */
+@media (hover: hover) {
+  .tag-chip:hover {
+    background: var(--color-primary);
+    color: var(--color-bg);
+    transform: translateY(-1px);
+  }
 }
 
 /* Selected filter chip — persistent version of the hover state. */

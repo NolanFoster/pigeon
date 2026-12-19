@@ -24,7 +24,8 @@ const POSTS = [
 for (const size of SIZES) {
   test(`screenshots: ${size.name}`, async ({ browser, baseURL }) => {
     const { name, ...options } = size;
-    const context = await browser.newContext({ colorScheme: 'light', ...options, baseURL });
+    // Reduced motion so cards aren't caught mid-fade.
+    const context = await browser.newContext({ colorScheme: 'light', reducedMotion: 'reduce', ...options, baseURL });
     const page = await context.newPage();
     const stamp = Date.now();
     const topic = `team-updates-${stamp}`;
@@ -45,6 +46,8 @@ for (const size of SIZES) {
     await expect(page.locator('.message-card')).toHaveCount(POSTS.length, { timeout: 15_000 });
     await page.locator('.toast-close').evaluateAll(btns => btns.forEach(b => b.click()));
     await page.evaluate(() => window.scrollTo(0, 0));
+    // Park the pointer so no chip shows a hover state.
+    await page.mouse.move(0, 0);
 
     await page.screenshot({ path: `screenshots/${name}-main.png` });
 
