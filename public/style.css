@@ -369,8 +369,8 @@
 }
 
 :root[data-theme="recessive-red"][data-scheme="dark"] {
-  --color-primary: #e9998a;
-  --color-primary-dark: #f1b3a7;
+  --color-primary: #f0939b;
+  --color-primary-dark: #f5b0b6;
   --color-bg: #150e0c;
   --color-surface: #1f1513;
   --color-text: #f1e5e1;
@@ -381,10 +381,10 @@
   --color-tab-bg: #2e1f1c;
   --color-code-bg: #0c0706;
   --color-code-text: #e8a58f;
-  --color-priority-3: #e9998a;
+  --color-priority-3: #f0939b;
   --color-priority-2: #b9a19b;
   --color-priority-1: #957a73;
-  --color-priority-3-text: #f1b3a7;
+  --color-priority-3-text: #f5b0b6;
   --color-surface-inverse: #2e1f1c;
   --color-on-surface-inverse: #f1e5e1;
   --color-on-surface-inverse-secondary: #c9aea6;
@@ -972,7 +972,7 @@ header h1 {
 
 .theme-options {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(13.5rem, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(17rem, 1fr));
   gap: 0.5rem;
 }
 
