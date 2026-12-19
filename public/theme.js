@@ -86,13 +86,16 @@
     var cs = getComputedStyle(root);
     var v = function (name) { return cs.getPropertyValue(name).trim(); };
     if (!v('--pigeon-body')) return;
+    // The edge colour follows the scheme, as it does for the header logo.
+    var edge = v(root.getAttribute('data-scheme') === 'dark' ? '--pigeon-edge-dark' : '--pigeon-edge');
+    var stroke = '" stroke="' + edge + '" stroke-width="1.2" stroke-linejoin="round"/>';
     var svg =
-      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="2 4 66 50">' +
-      '<path d="M30 30C31 20 33 12 37 7c1 7 4 15 8 21z" fill="' + v('--pigeon-shade') + '"/>' +
-      '<path d="M24 41 9 45c-1 2-.5 4 1 5.5L25 45.5z" fill="' + v('--pigeon-body') + '"/>' +
-      '<path d="M20 41c6-7 15-10 23-10 3 0 5-2 6-4 1-3 4-5 7-4 2 1 3 3 3 4l3 1.5-3 1c-1 3.5-4 6.5-8 8.5-6 4-15 7-23 7-4 0-7-1.5-8-4z" fill="' + v('--pigeon-body') + '" stroke="' + v('--pigeon-outline') + '" stroke-width="1.2"/>' +
-      '<path d="M29 37C23 31 14 27 4 25c5 3 8 6 10 8-4 0-7 0-11 0 6 3 11 5 16 6 5 1 10 0 14-2z" fill="' + v('--pigeon-wing') + '" stroke="' + v('--pigeon-outline') + '" stroke-width="1.2"/>' +
-      '<rect x="60" y="27" width="9" height="7" rx="1" transform="rotate(14 64 30)" fill="' + v('--pigeon-envelope') + '" stroke="' + v('--pigeon-outline') + '"/>' +
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="2 4 70 50">' +
+      '<path d="M29 31C30 21 33 12 38 6c.5 4 1 6 2.5 8 0 3 1.5 5 3 7 0 3 1.5 5 3.5 7z" fill="' + v('--pigeon-shade') + stroke +
+      '<path d="M24.5 40 7.5 42c-1.8 3-1.6 6.6.5 10L25.5 45.5z" fill="' + v('--pigeon-body') + stroke +
+      '<path d="M20 41c6-7 15-10 23-10 3 0 5-2 6-4 1-3 4-5 7-4 2 1 2.8 2.4 2.9 3.6 0 1.6-.3 2.8-.9 3.9-1 3.5-4 6.5-8 8.5-6 4-15 7-23 7-4 0-7-1.5-7-5z" fill="' + v('--pigeon-body') + stroke +
+      '<path d="M31.5 37.5C26 30 17 25.5 4.5 23c3.5 2.5 6 4.6 8 6.8-3.4-.2-6.6.3-9.6 1.4 3.4 1.8 6.4 3 9.4 3.9-2.8.6-5.2 1.6-7.3 3 6.5 2.2 13 2.9 18.5 2.3 3.6-.4 6.6-1.4 8-2.9z" fill="' + v('--pigeon-wing') + stroke +
+      '<rect x="59.5" y="27.5" width="10" height="7" rx="1" transform="rotate(14 64.5 31)" fill="' + v('--pigeon-envelope') + '" stroke="' + v('--pigeon-envelope-edge') + '"/>' +
       '</svg>';
     var link = document.getElementById('theme-favicon');
     if (!link) {
