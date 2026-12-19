@@ -1,4 +1,4 @@
-/* global Sortable, PigeonCrypto, PigeonKeystore */
+/* global Sortable, PigeonCrypto, PigeonKeystore, PigeonTheme */
 const state = {
   topics: JSON.parse(localStorage.getItem('pigeon_topics') || '[]'),
   // topicMeta[name] = { e2ee, salt, iter } — encryption config persisted alongside topics
@@ -1128,6 +1128,125 @@ if (settingsDialog) {
     if (!inside) settingsDialog.close();
   });
 }
+
+// ---------------------------------------------------------------------------
+// Theme: a pigeon colourway and light/dark appearance, chosen in Settings.
+// theme.js has already applied the saved choice before the first paint; this
+// builds the radio groups and keeps them in step.
+// ---------------------------------------------------------------------------
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+
+function makeCheckIcon() {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('class', 'theme-check');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  const path = document.createElementNS(SVG_NS, 'path');
+  path.setAttribute('d', 'M5 12.5l4.5 4.5L19 7.5');
+  path.setAttribute('fill', 'none');
+  path.setAttribute('stroke', 'currentColor');
+  path.setAttribute('stroke-width', '2.5');
+  path.setAttribute('stroke-linecap', 'round');
+  path.setAttribute('stroke-linejoin', 'round');
+  svg.appendChild(path);
+  return svg;
+}
+
+function makeThemeSwatch(themeId) {
+  const svg = document.createElementNS(SVG_NS, 'svg');
+  svg.setAttribute('class', 'theme-swatch');
+  svg.setAttribute('data-theme', themeId);
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  const use = document.createElementNS(SVG_NS, 'use');
+  use.setAttribute('href', '#pigeon-mark');
+  svg.appendChild(use);
+  return svg;
+}
+
+function syncThemeControls() {
+  if (typeof PigeonTheme === 'undefined') return;
+  const theme = PigeonTheme.getTheme();
+  const appearance = PigeonTheme.getAppearance();
+  document.querySelectorAll('.theme-radio').forEach((radio) => {
+    radio.checked = radio.value === theme;
+    radio.closest('.theme-option').classList.toggle('is-selected', radio.checked);
+  });
+  document.querySelectorAll('.appearance-radio').forEach((radio) => {
+    radio.checked = radio.value === appearance;
+    radio.closest('.appearance-option').classList.toggle('is-selected', radio.checked);
+  });
+}
+
+function buildThemeControls() {
+  const themeBox = document.getElementById('theme-options');
+  const appearanceBox = document.getElementById('appearance-options');
+  if (typeof PigeonTheme === 'undefined' || !themeBox || !appearanceBox) return;
+
+  PigeonTheme.themes.forEach((t) => {
+    const label = document.createElement('label');
+    label.className = 'theme-option';
+    const radio = document.createElement('input');
+    radio.type = 'radio';
+    radio.name = 'pigeon-theme';
+    radio.value = t.id;
+    radio.className = 'theme-radio';
+    // Named by the theme name alone, with the description read after it, so
+    // a screen reader says "Blue bar, radio button" rather than the whole card.
+    radio.setAttribute('aria-labelledby', `theme-name-${t.id}`);
+    radio.setAttribute('aria-describedby', `theme-desc-${t.id}`);
+    const text = document.createElement('span');
+    text.className = 'theme-option-text';
+    const name = document.createElement('span');
+    name.className = 'theme-option-name';
+    name.id = `theme-name-${t.id}`;
+    name.textContent = t.name;
+    const desc = document.createElement('span');
+    desc.className = 'theme-option-desc';
+    desc.id = `theme-desc-${t.id}`;
+    desc.textContent = t.description;
+    text.append(name, desc);
+    label.append(radio, makeThemeSwatch(t.id), text, makeCheckIcon());
+    themeBox.appendChild(label);
+  });
+
+  PigeonTheme.appearances.forEach((a) => {
+    const label = document.createElement('label');
+    label.className = 'appearance-option';
+    const radio = document.createElement('input');
+    radio.type = 'radio';
+    radio.name = 'pigeon-appearance';
+    radio.value = a.id;
+    radio.className = 'appearance-radio';
+    const name = document.createElement('span');
+    name.textContent = a.name;
+    label.append(radio, name);
+    appearanceBox.appendChild(label);
+  });
+
+  themeBox.addEventListener('change', (e) => {
+    const radio = e.target.closest('.theme-radio');
+    if (!radio || !radio.checked) return;
+    PigeonTheme.setTheme(radio.value);
+    const chosen = PigeonTheme.themes.find((t) => t.id === radio.value);
+    if (chosen) announce(`Theme set to ${chosen.name}.`);
+  });
+
+  appearanceBox.addEventListener('change', (e) => {
+    const radio = e.target.closest('.appearance-radio');
+    if (!radio || !radio.checked) return;
+    PigeonTheme.setAppearance(radio.value);
+    const chosen = PigeonTheme.appearances.find((a) => a.id === radio.value);
+    if (chosen) announce(`Appearance set to ${chosen.name}.`);
+  });
+
+  PigeonTheme.onChange(syncThemeControls);
+  syncThemeControls();
+}
+
+buildThemeControls();
 
 // ---------------------------------------------------------------------------
 // Topic backup: save the topic list to a file and restore it after the
@@ -3287,7 +3406,9 @@ function closeCompose({ restoreFocus = false } = {}) {
 
 let editor = null;
 if (typeof toastui !== 'undefined' && toastui.Editor) {
-  const isDarkMode = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  const isDarkMode = typeof PigeonTheme !== 'undefined'
+    ? PigeonTheme.getScheme() === 'dark'
+    : Boolean(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
   editor = new toastui.Editor({
     el: document.querySelector('#compose-editor-container'),
     height: '150px',
@@ -3304,9 +3425,14 @@ if (typeof toastui !== 'undefined' && toastui.Editor) {
     ]
   });
 
-  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', event => {
-    // Basic reload for theme updates could be done, or dynamically swap classes
-  });
+  // Follow light/dark changes (system or the Appearance setting) without a
+  // reload. Toast UI marks its dark theme with this class on its root.
+  if (typeof PigeonTheme !== 'undefined') {
+    PigeonTheme.onChange(({ scheme }) => {
+      const ui = document.querySelector('#compose-editor-container .toastui-editor-defaultUI');
+      if (ui) ui.classList.toggle('toastui-editor-dark', scheme === 'dark');
+    });
+  }
 }
 
 sendBtn.addEventListener('click', sendMessage);

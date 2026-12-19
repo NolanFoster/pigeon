@@ -10,8 +10,16 @@
   --color-text-secondary: #6b5b48;
   --color-text-muted: #5a4a38;
   --color-border: #d4c5b0;
+  /* Edges of text fields and selects. Decorative card borders use
+     --color-border; a field's edge is the only thing that shows where to type,
+     so it needs 3:1 against the surface (WCAG 1.4.11). */
+  --color-control-border: #8c7a66;
   --color-accent-green: #7a8b5c;
   --color-accent-green-dark: #647345;
+  /* Green used as text (push is on, copied). The accent is tuned for checkbox
+     edges and bars; text on its own 15% tint needs a deeper value. */
+  --color-accent-green-text: #4a5631;
+  --color-on-accent-green-dark: #fff;
   --color-tab-bg: #e8dfd3;
   --color-code-bg: #1a1510;
   --color-code-text: #d4a86c;
@@ -54,44 +62,459 @@
   --dur-med: 260ms;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --color-primary: #d4a86c;
-    --color-primary-dark: #e0b884;
-    --color-bg: #12100d;
-    --color-surface: #1a1714;
-    --color-text: #e8dfd3;
-    --color-text-secondary: #a89784;
-    --color-text-muted: #b5a894;
-    --color-border: #3a322a;
-    --shadow-card: 0 1px 0 rgba(0, 0, 0, 0.4), 0 8px 24px -12px rgba(0, 0, 0, 0.6);
-    --shadow-card-hover: 0 1px 0 rgba(0, 0, 0, 0.4), 0 14px 32px -14px rgba(0, 0, 0, 0.7);
-    --color-accent-green: #647345;
-    --color-accent-green-dark: #7a8b5c;
-    --color-tab-bg: #2c2418;
-    --color-code-bg: #0a0806;
-    --color-code-text: #d4a86c;
-    --color-error: #ef8a7d;
-    /* Priority tokens were previously defined only once, so the light-mode
-       values stayed in force on dark surfaces — #c0392b badge text on #1a1714
-       is 3.3:1. These are the dark-scheme equivalents. */
-    --color-priority-5: #ef8a7d;
-    --color-priority-4: #e0a86a;
-    --color-priority-3: #d4a86c;
-    --color-priority-2: #a89784;
-    --color-priority-1: #8c7a66;
-    --priority-5-wash: rgba(239, 138, 125, 0.10);
-    --priority-4-wash: rgba(224, 168, 106, 0.09);
-    --color-priority-5-text: #f5a89e;
-    --color-priority-4-text: #e8bb87;
-    --color-priority-3-text: #dcb684;
+/* theme.js sets data-scheme from the Appearance setting or, by default, the
+   system's prefers-color-scheme. */
+:root[data-scheme="dark"] {
+  --color-primary: #d4a86c;
+  --color-primary-dark: #e0b884;
+  --color-bg: #12100d;
+  --color-surface: #1a1714;
+  --color-text: #e8dfd3;
+  --color-text-secondary: #a89784;
+  --color-text-muted: #b5a894;
+  --color-border: #3a322a;
+  --color-control-border: #7d6c5a;
+  --shadow-card: 0 1px 0 rgba(0, 0, 0, 0.4), 0 8px 24px -12px rgba(0, 0, 0, 0.6);
+  --shadow-card-hover: 0 1px 0 rgba(0, 0, 0, 0.4), 0 14px 32px -14px rgba(0, 0, 0, 0.7);
+  --color-accent-green: #647345;
+  --color-accent-green-dark: #7a8b5c;
+  --color-accent-green-text: #a9bb85;
+  --color-on-accent-green-dark: #0e0f0a;
+  --color-tab-bg: #2c2418;
+  --color-code-bg: #0a0806;
+  --color-code-text: #d4a86c;
+  --color-error: #ef8a7d;
+  /* Priority tokens were previously defined only once, so the light-mode
+     values stayed in force on dark surfaces — #c0392b badge text on #1a1714
+     is 3.3:1. These are the dark-scheme equivalents. */
+  --color-priority-5: #ef8a7d;
+  --color-priority-4: #e0a86a;
+  --color-priority-3: #d4a86c;
+  --color-priority-2: #a89784;
+  --color-priority-1: #8c7a66;
+  --priority-5-wash: rgba(239, 138, 125, 0.10);
+  --priority-4-wash: rgba(224, 168, 106, 0.09);
+  --color-priority-5-text: #f5a89e;
+  --color-priority-4-text: #e8bb87;
+  --color-priority-3-text: #dcb684;
 
-    /* On a dark page the inverted panel becomes a *lighter* elevated surface,
-       not a cream block. */
-    --color-surface-inverse: #241f19;
-    --color-on-surface-inverse: #e8dfd3;
-    --color-on-surface-inverse-secondary: #b0a08c;
-  }
+  /* On a dark page the inverted panel becomes a *lighter* elevated surface,
+     not a cream block. */
+  --color-surface-inverse: #241f19;
+  --color-on-surface-inverse: #e8dfd3;
+  --color-on-surface-inverse-secondary: #b0a08c;
+}
+
+/* --- Pigeon colour themes ----------------------------------------------- *
+ * Each theme is a real pigeon colour pattern. theme.js puts the chosen one
+ * on <html> as data-theme, and the light or dark scheme as data-scheme.
+ *
+ * [data-theme] alone holds the bird's own colours (the logo and the swatches
+ * in Settings), so a swatch can show its theme anywhere on the page. The
+ * :root blocks hold the interface colours for each scheme. Every text and
+ * control pairing is checked against WCAG 2.2 AA by tests/e2e/themes.spec.js
+ * (4.5:1 for text, 3:1 for control edges and icons).
+ */
+
+/* Brown: the original Pigeon colours. Its interface tokens are the defaults
+   at the top of this file. */
+:root,
+[data-theme="brown"] {
+  --pigeon-body: #654f44;
+  --pigeon-shade: #43322b;
+  --pigeon-wing: #ece6e1;
+  --pigeon-mark: #43322b;
+  --pigeon-bars: none;
+  --pigeon-checks: none;
+  --pigeon-neck: #654f44;
+  --pigeon-neck-2: #654f44;
+  --pigeon-tail-band: #43322b;
+  --pigeon-eye: #2c2418;
+  --pigeon-beak: #43322b;
+  --pigeon-envelope: #ffffff;
+  --pigeon-envelope-edge: #a89a8f;
+  --pigeon-edge: #43322b;
+  --pigeon-edge-dark: #8f7a6e;
+}
+
+/* Blue bar: the wild rock dove. Slate blue-grey, two black wing bars, a green
+   and purple neck and a dark band at the end of the tail. */
+[data-theme="blue-bar"] {
+  --pigeon-body: #8d9aa6;
+  --pigeon-shade: #6b7884;
+  --pigeon-wing: #aab5bf;
+  --pigeon-mark: #1f252b;
+  --pigeon-bars: inline;
+  --pigeon-checks: none;
+  --pigeon-neck: #3f8a66;
+  --pigeon-neck-2: #7b4f93;
+  --pigeon-tail-band: #262c33;
+  --pigeon-eye: #e0822a;
+  --pigeon-beak: #2e3135;
+  --pigeon-envelope: #fbf8f2;
+  --pigeon-envelope-edge: #6b7884;
+  --pigeon-edge: #4a5662;
+  --pigeon-edge-dark: #4a5662;
+}
+
+:root[data-theme="blue-bar"] {
+  --color-primary: #3a5670;
+  --color-primary-dark: #2c4458;
+  --color-bg: #f4f6f8;
+  --color-surface: #fff;
+  --color-text: #1d2731;
+  --color-text-secondary: #4b5966;
+  --color-text-muted: #45525e;
+  --color-border: #ccd5dd;
+  --color-control-border: #7d8a96;
+  --color-tab-bg: #e1e7ec;
+  --color-code-bg: #121a21;
+  --color-code-text: #a9c4dc;
+  --color-priority-3: #3a5670;
+  --color-priority-2: #4b5966;
+  --color-priority-1: #6b7884;
+  --color-priority-3-text: #263a4c;
+  --color-surface-inverse: #1d2731;
+  --color-on-surface-inverse: #e1e7ec;
+  --color-on-surface-inverse-secondary: #aab5bf;
+}
+
+:root[data-theme="blue-bar"][data-scheme="dark"] {
+  --color-primary: #a3bdd3;
+  --color-primary-dark: #bdd0e1;
+  --color-bg: #0f1317;
+  --color-surface: #171c21;
+  --color-text: #e3e8ec;
+  --color-text-secondary: #a2afba;
+  --color-text-muted: #b0bcc6;
+  --color-border: #2c353e;
+  --color-control-border: #6b7884;
+  --color-tab-bg: #222a32;
+  --color-code-bg: #080b0e;
+  --color-code-text: #a9c4dc;
+  --color-priority-3: #a3bdd3;
+  --color-priority-2: #a2afba;
+  --color-priority-1: #7f8c98;
+  --color-priority-3-text: #b8cde0;
+  --color-surface-inverse: #222a32;
+  --color-on-surface-inverse: #e3e8ec;
+  --color-on-surface-inverse-secondary: #aab5bf;
+}
+
+/* Blue checker: darker slate, the wing shield covered in a check pattern. */
+[data-theme="blue-checker"] {
+  --pigeon-body: #6e7a85;
+  --pigeon-shade: #4f5a64;
+  --pigeon-wing: #8d98a2;
+  --pigeon-mark: #22282e;
+  --pigeon-bars: none;
+  --pigeon-checks: inline;
+  --pigeon-neck: #3f8a66;
+  --pigeon-neck-2: #7b4f93;
+  --pigeon-tail-band: #22282e;
+  --pigeon-eye: #e0822a;
+  --pigeon-beak: #2e3135;
+  --pigeon-envelope: #fbf8f2;
+  --pigeon-envelope-edge: #4f5a64;
+  --pigeon-edge: #3a434c;
+  --pigeon-edge-dark: #8a96a1;
+}
+
+:root[data-theme="blue-checker"] {
+  --color-primary: #3b4550;
+  --color-primary-dark: #2b333c;
+  --color-bg: #f2f3f5;
+  --color-surface: #fff;
+  --color-text: #1b1f24;
+  --color-text-secondary: #4d5660;
+  --color-text-muted: #444c55;
+  --color-border: #cdd1d6;
+  --color-control-border: #7f8790;
+  --color-tab-bg: #e0e3e7;
+  --color-code-bg: #15191d;
+  --color-code-text: #b7c3ce;
+  --color-priority-3: #3b4550;
+  --color-priority-2: #4d5660;
+  --color-priority-1: #6e7a85;
+  --color-priority-3-text: #2b333c;
+  --color-surface-inverse: #1b1f24;
+  --color-on-surface-inverse: #e0e3e7;
+  --color-on-surface-inverse-secondary: #a9b1b9;
+}
+
+:root[data-theme="blue-checker"][data-scheme="dark"] {
+  --color-primary: #b3bec9;
+  --color-primary-dark: #cbd3db;
+  --color-bg: #0e1114;
+  --color-surface: #16191d;
+  --color-text: #e4e7ea;
+  --color-text-secondary: #a3abb3;
+  --color-text-muted: #b1b8bf;
+  --color-border: #2d3238;
+  --color-control-border: #6c757e;
+  --color-tab-bg: #22272c;
+  --color-code-bg: #08090b;
+  --color-code-text: #b7c3ce;
+  --color-priority-3: #b3bec9;
+  --color-priority-2: #a3abb3;
+  --color-priority-1: #7d8790;
+  --color-priority-3-text: #c5ced6;
+  --color-surface-inverse: #22272c;
+  --color-on-surface-inverse: #e4e7ea;
+  --color-on-surface-inverse-secondary: #a9b1b9;
+}
+
+/* Ash red: pale silvery ash with rusty red wing bars and a pinkish neck. */
+[data-theme="ash-red"] {
+  --pigeon-body: #d8cfcb;
+  --pigeon-shade: #bfb2ac;
+  --pigeon-wing: #e7e0dc;
+  --pigeon-mark: #a5452d;
+  --pigeon-bars: inline;
+  --pigeon-checks: none;
+  --pigeon-neck: #c98a72;
+  --pigeon-neck-2: #a56a7c;
+  --pigeon-tail-band: #c2a497;
+  --pigeon-eye: #e0822a;
+  --pigeon-beak: #d9b9a8;
+  --pigeon-envelope: #ffffff;
+  --pigeon-envelope-edge: #a5452d;
+  --pigeon-edge: #8f6f63;
+  --pigeon-edge-dark: #8f6f63;
+}
+
+:root[data-theme="ash-red"] {
+  --color-primary: #96402a;
+  --color-primary-dark: #7a3220;
+  --color-bg: #fbf7f6;
+  --color-surface: #fff;
+  --color-text: #2b2220;
+  --color-text-secondary: #685551;
+  --color-text-muted: #5c4a46;
+  --color-border: #e3d6d1;
+  --color-control-border: #9a8580;
+  --color-tab-bg: #f1e7e3;
+  --color-code-bg: #1c1412;
+  --color-code-text: #e3a68f;
+  --color-priority-3: #96402a;
+  --color-priority-2: #685551;
+  --color-priority-1: #8a7671;
+  --color-priority-3-text: #6e2c1c;
+  --color-surface-inverse: #2b2220;
+  --color-on-surface-inverse: #f1e7e3;
+  --color-on-surface-inverse-secondary: #c3b2ad;
+}
+
+:root[data-theme="ash-red"][data-scheme="dark"] {
+  --color-primary: #eba38a;
+  --color-primary-dark: #f2b9a5;
+  --color-bg: #141010;
+  --color-surface: #1d1817;
+  --color-text: #efe7e4;
+  --color-text-secondary: #b5a5a0;
+  --color-text-muted: #c1b3ae;
+  --color-border: #3a302d;
+  --color-control-border: #85716b;
+  --color-tab-bg: #2b2321;
+  --color-code-bg: #0b0807;
+  --color-code-text: #e3a68f;
+  --color-priority-3: #eba38a;
+  --color-priority-2: #b5a5a0;
+  --color-priority-1: #8f7d78;
+  --color-priority-3-text: #f2b9a5;
+  --color-surface-inverse: #2b2321;
+  --color-on-surface-inverse: #efe7e4;
+  --color-on-surface-inverse-secondary: #c3b2ad;
+}
+
+/* Recessive red: solid deep mahogany all over, with a purple-bronze neck. */
+[data-theme="recessive-red"] {
+  --pigeon-body: #7a2e22;
+  --pigeon-shade: #5a2017;
+  --pigeon-wing: #8c3a2b;
+  --pigeon-mark: #5a2017;
+  --pigeon-bars: none;
+  --pigeon-checks: none;
+  --pigeon-neck: #9a4a6a;
+  --pigeon-neck-2: #a35a2c;
+  --pigeon-tail-band: #6a271c;
+  --pigeon-eye: #f0b030;
+  --pigeon-beak: #e7c2a8;
+  --pigeon-envelope: #fdf8f3;
+  --pigeon-envelope-edge: #b07a6c;
+  --pigeon-edge: #4a1912;
+  --pigeon-edge-dark: #b8786a;
+}
+
+:root[data-theme="recessive-red"] {
+  --color-primary: #74261b;
+  --color-primary-dark: #5c1c13;
+  --color-bg: #fbf6f3;
+  --color-surface: #fff;
+  --color-text: #2d1a16;
+  --color-text-secondary: #6e4c45;
+  --color-text-muted: #61423c;
+  --color-border: #e6d3cc;
+  --color-control-border: #a0807a;
+  --color-tab-bg: #f2e3dd;
+  --color-code-bg: #1d100d;
+  --color-code-text: #e8a58f;
+  --color-priority-3: #74261b;
+  --color-priority-2: #6e4c45;
+  --color-priority-1: #93746d;
+  --color-priority-3-text: #5c1c13;
+  --color-surface-inverse: #2d1a16;
+  --color-on-surface-inverse: #f2e3dd;
+  --color-on-surface-inverse-secondary: #c9aea6;
+}
+
+:root[data-theme="recessive-red"][data-scheme="dark"] {
+  --color-primary: #f0939b;
+  --color-primary-dark: #f5b0b6;
+  --color-bg: #150e0c;
+  --color-surface: #1f1513;
+  --color-text: #f1e5e1;
+  --color-text-secondary: #b9a19b;
+  --color-text-muted: #c5aea8;
+  --color-border: #3e2c28;
+  --color-control-border: #8c6c65;
+  --color-tab-bg: #2e1f1c;
+  --color-code-bg: #0c0706;
+  --color-code-text: #e8a58f;
+  --color-priority-3: #f0939b;
+  --color-priority-2: #b9a19b;
+  --color-priority-1: #957a73;
+  --color-priority-3-text: #f5b0b6;
+  --color-surface-inverse: #2e1f1c;
+  --color-on-surface-inverse: #f1e5e1;
+  --color-on-surface-inverse-secondary: #c9aea6;
+}
+
+/* Spread black: black all over with a green and purple sheen on the neck. */
+[data-theme="spread-black"] {
+  --pigeon-body: #1e1e21;
+  --pigeon-shade: #111113;
+  --pigeon-wing: #2a2a2f;
+  --pigeon-mark: #111113;
+  --pigeon-bars: none;
+  --pigeon-checks: none;
+  --pigeon-neck: #2f8a62;
+  --pigeon-neck-2: #7a45a0;
+  --pigeon-tail-band: #111113;
+  --pigeon-eye: #e0822a;
+  --pigeon-beak: #2a2a2f;
+  --pigeon-envelope: #f6f4ef;
+  --pigeon-envelope-edge: #77777f;
+  --pigeon-edge: #5c5c66;
+  --pigeon-edge-dark: #8a8a94;
+}
+
+:root[data-theme="spread-black"] {
+  --color-primary: #1f3b30;
+  --color-primary-dark: #142a21;
+  --color-bg: #f6f6f4;
+  --color-surface: #fff;
+  --color-text: #141414;
+  --color-text-secondary: #505052;
+  --color-text-muted: #454547;
+  --color-border: #d6d6d3;
+  --color-control-border: #838386;
+  --color-tab-bg: #e5e5e2;
+  --color-code-bg: #0e0e0f;
+  --color-code-text: #8fd3b2;
+  --color-priority-3: #1f3b30;
+  --color-priority-2: #505052;
+  --color-priority-1: #727275;
+  --color-priority-3-text: #142a21;
+  --color-surface-inverse: #141414;
+  --color-on-surface-inverse: #e5e5e2;
+  --color-on-surface-inverse-secondary: #aeaeab;
+}
+
+:root[data-theme="spread-black"][data-scheme="dark"] {
+  --color-primary: #7fcca6;
+  --color-primary-dark: #9cd9bb;
+  --color-bg: #0b0b0c;
+  --color-surface: #151517;
+  --color-text: #ececee;
+  --color-text-secondary: #a6a6ac;
+  --color-text-muted: #b4b4ba;
+  --color-border: #2e2e33;
+  --color-control-border: #6e6e76;
+  --color-tab-bg: #222226;
+  --color-code-bg: #050506;
+  --color-code-text: #8fd3b2;
+  --color-priority-3: #7fcca6;
+  --color-priority-2: #a6a6ac;
+  --color-priority-1: #7f7f87;
+  --color-priority-3-text: #9cd9bb;
+  --color-surface-inverse: #222226;
+  --color-on-surface-inverse: #ececee;
+  --color-on-surface-inverse-secondary: #aeaeb4;
+}
+
+/* White dove: all white, with a pink beak and dark eye. The bird gets a grey
+   outline so it still shows on a white page. */
+[data-theme="white-dove"] {
+  --pigeon-body: #fbfbfa;
+  --pigeon-shade: #e9ebed;
+  --pigeon-wing: #ffffff;
+  --pigeon-mark: #ffffff;
+  --pigeon-bars: none;
+  --pigeon-checks: none;
+  --pigeon-neck: #f2f2f0;
+  --pigeon-neck-2: #f2f2f0;
+  --pigeon-tail-band: #f2f2f0;
+  --pigeon-eye: #2b211b;
+  --pigeon-beak: #e3a594;
+  --pigeon-envelope: #dbe7f2;
+  --pigeon-envelope-edge: #5f6d7a;
+  --pigeon-edge: #737c85;
+  --pigeon-edge-dark: #737c85;
+}
+
+:root[data-theme="white-dove"] {
+  --color-primary: #4a5561;
+  --color-primary-dark: #37404a;
+  --color-bg: #fafafa;
+  --color-surface: #fff;
+  --color-text: #22262a;
+  --color-text-secondary: #555c63;
+  --color-text-muted: #4b5258;
+  --color-border: #dcdfe2;
+  --color-control-border: #858c93;
+  --color-tab-bg: #eceef0;
+  --color-code-bg: #16191c;
+  --color-code-text: #c9d6e2;
+  --color-priority-3: #4a5561;
+  --color-priority-2: #555c63;
+  --color-priority-1: #737a81;
+  --color-priority-3-text: #37404a;
+  --color-surface-inverse: #22262a;
+  --color-on-surface-inverse: #eceef0;
+  --color-on-surface-inverse-secondary: #b3b9bf;
+}
+
+:root[data-theme="white-dove"][data-scheme="dark"] {
+  --color-primary: #eef1f4;
+  --color-primary-dark: #ffffff;
+  --color-bg: #101214;
+  --color-surface: #181b1e;
+  --color-text: #f2f4f6;
+  --color-text-secondary: #a9b0b7;
+  --color-text-muted: #b7bdc3;
+  --color-border: #2e3338;
+  --color-control-border: #737b83;
+  --color-tab-bg: #24282c;
+  --color-code-bg: #08090a;
+  --color-code-text: #c9d6e2;
+  --color-priority-3: #eef1f4;
+  --color-priority-2: #a9b0b7;
+  --color-priority-1: #808890;
+  --color-priority-3-text: #eef1f4;
+  --color-surface-inverse: #24282c;
+  --color-on-surface-inverse: #f2f4f6;
+  --color-on-surface-inverse-secondary: #b3b9bf;
 }
 
 * {
@@ -205,7 +628,7 @@ body.compose-open .container {
 
 .toast-success {
   background: var(--color-accent-green-dark);
-  color: #fff;
+  color: var(--color-on-accent-green-dark);
 }
 
 .toast-text {
@@ -288,7 +711,7 @@ body.compose-open .container {
   min-height: 44px;
   margin: -0.5rem 0 1.25rem;
   padding: 0.6rem 0.75rem;
-  border: 1px solid var(--color-border);
+  border: 1px solid var(--color-control-border);
   border-radius: var(--radius-sm);
   background: var(--color-bg);
   color: var(--color-text);
@@ -479,7 +902,189 @@ header h1 {
 
 .logo {
   height: 2.5rem;
-  width: auto;
+  width: 3.5rem;
+  flex-shrink: 0;
+}
+
+/* --- The Pigeon bird (header logo and theme swatches) -------------------- */
+
+.svg-defs {
+  position: absolute;
+  width: 0;
+  height: 0;
+  overflow: hidden;
+}
+
+.pg-shade { fill: var(--pigeon-shade); }
+.pg-body { fill: var(--pigeon-body); }
+.pg-wing { fill: var(--pigeon-wing); }
+.pg-mark { fill: var(--pigeon-mark); }
+.pg-tailband { fill: var(--pigeon-tail-band); }
+.pg-neck { fill: var(--pigeon-neck); opacity: 0.9; }
+.pg-neck2 { fill: var(--pigeon-neck-2); opacity: 0.9; }
+.pg-eye { fill: var(--pigeon-eye); }
+.pg-beak { fill: var(--pigeon-beak); }
+.pg-bars { display: var(--pigeon-bars); }
+.pg-checks { display: var(--pigeon-checks); }
+
+.pg-edge {
+  stroke: var(--pigeon-edge);
+  stroke-width: 0.9;
+  stroke-linejoin: round;
+}
+
+:root[data-scheme="dark"] .pg-edge {
+  stroke: var(--pigeon-edge-dark);
+}
+
+.pg-envelope {
+  fill: var(--pigeon-envelope);
+  stroke: var(--pigeon-envelope-edge);
+  stroke-width: 0.8;
+}
+
+.pg-envelope-line {
+  fill: none;
+  stroke: var(--pigeon-envelope-edge);
+  stroke-width: 0.8;
+}
+
+/* --- Theme picker (Settings) --------------------------------------------- */
+
+.theme-fieldset {
+  border: 0;
+  padding: 0;
+  margin: 0 0 1rem;
+  min-width: 0;
+}
+
+.theme-fieldset:last-child {
+  margin-bottom: 0;
+}
+
+.theme-legend {
+  padding: 0;
+  margin-bottom: 0.5rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--color-text-secondary);
+}
+
+.theme-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(17rem, 1fr));
+  gap: 0.5rem;
+}
+
+/* Each choice is a whole-card label around a real radio button, so it gets
+   the native radio keyboard behaviour (Tab into the group, arrow keys to
+   move) and is announced as "Blue bar, radio button, 2 of 7". */
+.theme-option {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  min-height: 44px;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--color-control-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+  color: var(--color-text);
+  cursor: pointer;
+}
+
+.theme-option:hover {
+  border-color: var(--color-primary);
+}
+
+/* Selected is shown by a thicker border, a tint and a check mark, never by
+   colour alone (WCAG 1.4.1). */
+.theme-option.is-selected {
+  border-color: var(--color-primary);
+  box-shadow: inset 0 0 0 1px var(--color-primary);
+  background: color-mix(in srgb, var(--color-primary) 7%, var(--color-surface));
+}
+
+.theme-radio,
+.appearance-radio {
+  flex-shrink: 0;
+  width: 1.1rem;
+  height: 1.1rem;
+  margin: 0;
+  accent-color: var(--color-primary);
+}
+
+.theme-swatch {
+  flex-shrink: 0;
+  width: 3.5rem;
+  height: 2.5rem;
+}
+
+.theme-option-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.3;
+}
+
+.theme-option-name {
+  font-weight: 600;
+  font-size: 0.9rem;
+}
+
+.theme-option-desc {
+  font-size: 0.8rem;
+  color: var(--color-text-secondary);
+}
+
+.theme-check {
+  flex-shrink: 0;
+  margin-left: auto;
+  width: 18px;
+  height: 18px;
+  color: var(--color-primary);
+  visibility: hidden;
+}
+
+.theme-option.is-selected .theme-check {
+  visibility: visible;
+}
+
+.appearance-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.appearance-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 44px;
+  padding: 0.4rem 0.9rem;
+  border: 1px solid var(--color-control-border);
+  border-radius: var(--radius-pill);
+  background: var(--color-surface);
+  color: var(--color-text);
+  font-size: 0.9rem;
+  cursor: pointer;
+}
+
+.appearance-option:hover {
+  border-color: var(--color-primary);
+}
+
+.appearance-option.is-selected {
+  border-color: var(--color-primary);
+  box-shadow: inset 0 0 0 1px var(--color-primary);
+  font-weight: 600;
+}
+
+@media (forced-colors: active) {
+  .theme-option.is-selected,
+  .appearance-option.is-selected {
+    border: 3px solid Highlight;
+  }
 }
 
 .subtitle {
@@ -506,7 +1111,7 @@ header h1 {
   flex: 1;
   min-height: 44px;
   padding: 0.75rem 1rem;
-  border: 1px solid var(--color-border);
+  border: 1px solid var(--color-control-border);
   border-radius: var(--radius-md);
   font-size: 1rem;
   outline: none;
@@ -560,7 +1165,7 @@ header h1 {
   min-width: 12rem;
   min-height: 44px;
   padding: 0.5rem 0.75rem;
-  border: 1px solid var(--color-border);
+  border: 1px solid var(--color-control-border);
   border-radius: var(--radius-md);
   background: var(--color-surface);
   color: var(--color-text);
@@ -600,7 +1205,7 @@ button {
 .push-btn.enabled {
   background: color-mix(in srgb, var(--color-accent-green) 15%, transparent);
   border-color: var(--color-accent-green);
-  color: var(--color-accent-green);
+  color: var(--color-accent-green-text);
 }
 
 .push-btn.enabled:hover {
@@ -1030,7 +1635,7 @@ button {
 }
 
 .copy-btn.copied {
-  color: var(--color-accent-green);
+  color: var(--color-accent-green-text);
   animation: copyPulse 400ms var(--ease-out);
 }
 
@@ -1678,7 +2283,7 @@ button.msg-reply-ref:focus-visible {
 .compose select {
   min-height: 44px;
   padding: 0.55rem 0.8rem;
-  border: 1px solid var(--color-border);
+  border: 1px solid var(--color-control-border);
   border-radius: var(--radius-md);
   font-size: 0.9rem;
   outline: none;
