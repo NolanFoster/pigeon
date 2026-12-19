@@ -72,6 +72,13 @@ for (const size of SIZES) {
     await page.locator('#settings-close-btn').click();
     await expect(page.locator('#settings-dialog')).toBeHidden();
 
+    // The theme loop below sets light and dark itself, so phone-dark would
+    // only repeat the phone pictures.
+    if (name === 'phone-dark') {
+      await context.close();
+      return;
+    }
+
     // The main screen in every theme, light and dark.
     for (const scheme of ['light', 'dark']) {
       for (const theme of THEMES) {

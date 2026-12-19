@@ -175,6 +175,7 @@ for (const scheme of ['light', 'dark']) {
         ['active tab text', c.primary, c['tab-bg'], 4.5],
         ['hovered tab text', c.primary, mix(c.primary, 0.12, c['tab-bg']), 4.5],
         ['hovered outline button', c.primary, mix(c.primary, 0.10, c.surface), 4.5],
+        ['open add-topic button', c.primary, mix(c.primary, 0.15, c.bg), 4.5],
         ['primary button label', c.bg, c.primary, 4.5],
         ['primary button label (hover)', c.bg, c['primary-dark'], 4.5],
         ['P3 badge', c['priority-3-text'], mix(c['priority-3'], 0.14, c.surface), 4.5],
