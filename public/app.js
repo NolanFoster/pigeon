@@ -1193,11 +1193,15 @@ function buildThemeControls() {
     radio.name = 'pigeon-theme';
     radio.value = t.id;
     radio.className = 'theme-radio';
+    // Named by the theme name alone, with the description read after it, so
+    // a screen reader says "Blue bar, radio button" rather than the whole card.
+    radio.setAttribute('aria-labelledby', `theme-name-${t.id}`);
     radio.setAttribute('aria-describedby', `theme-desc-${t.id}`);
     const text = document.createElement('span');
     text.className = 'theme-option-text';
     const name = document.createElement('span');
     name.className = 'theme-option-name';
+    name.id = `theme-name-${t.id}`;
     name.textContent = t.name;
     const desc = document.createElement('span');
     desc.className = 'theme-option-desc';
