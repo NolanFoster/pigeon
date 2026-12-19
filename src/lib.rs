@@ -12,6 +12,7 @@ const INDEX_HTML: &str = include_str!("../public/index.html");
 const APP_JS: &str = include_str!("../public/app.js");
 const CRYPTO_JS: &str = include_str!("../public/crypto.js");
 const KEYSTORE_JS: &str = include_str!("../public/keystore.js");
+const THEME_JS: &str = include_str!("../public/theme.js");
 const STYLE_CSS: &str = include_str!("../public/style.css");
 const SW_JS: &str = include_str!("../public/sw.js");
 const MANIFEST_JSON: &str = include_str!("../public/manifest.json");
@@ -137,6 +138,9 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         }
         "/keystore.js" => {
             return serve_app_file(&req, KEYSTORE_JS, "application/javascript; charset=utf-8")
+        }
+        "/theme.js" => {
+            return serve_app_file(&req, THEME_JS, "application/javascript; charset=utf-8")
         }
         "/style.css" => return serve_app_file(&req, STYLE_CSS, "text/css; charset=utf-8"),
         "/sw.js" => {

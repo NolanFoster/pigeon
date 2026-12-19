@@ -5,6 +5,8 @@ import { openAddTopic, openTopicMenu } from './helpers.js';
 // screenshots/ so a pull request can show what changed. CI uploads the
 // folder as the "screenshots" artifact.
 
+const THEMES = ['brown', 'blue-bar', 'blue-checker', 'ash-red', 'recessive-red', 'spread-black', 'white-dove'];
+
 const SIZES = [
   { name: 'desktop', viewport: { width: 1280, height: 800 } },
   { name: 'phone', viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, deviceScaleFactor: 2 },
@@ -63,6 +65,32 @@ for (const size of SIZES) {
     await page.locator('#settings-btn').click();
     await expect(page.locator('#settings-dialog')).toBeVisible();
     await page.screenshot({ path: `screenshots/${name}-settings.png` });
+
+    // The theme picker, scrolled into view.
+    await page.locator('#settings-theme-heading').scrollIntoViewIfNeeded();
+    await page.screenshot({ path: `screenshots/${name}-settings-theme.png` });
+    await page.locator('#settings-close-btn').click();
+    await expect(page.locator('#settings-dialog')).toBeHidden();
+
+    // The main screen in every theme, light and dark.
+    for (const scheme of ['light', 'dark']) {
+      for (const theme of THEMES) {
+        await page.evaluate(({ theme, scheme }) => {
+          window.PigeonTheme.setTheme(theme);
+          window.PigeonTheme.setAppearance(scheme);
+        }, { theme, scheme });
+        await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
+        await expect(page.locator('html')).toHaveAttribute('data-scheme', scheme);
+        await page.screenshot({ path: `screenshots/${name}-theme-${theme}-${scheme}.png` });
+      }
+    }
+
+    // The picker itself with a non-default theme chosen, in dark mode.
+    await page.evaluate(() => window.PigeonTheme.setTheme('blue-bar'));
+    await page.locator('#settings-btn').click();
+    await expect(page.locator('#settings-dialog')).toBeVisible();
+    await page.locator('#settings-theme-heading').scrollIntoViewIfNeeded();
+    await page.screenshot({ path: `screenshots/${name}-settings-theme-blue-bar-dark.png` });
 
     await context.close();
   });

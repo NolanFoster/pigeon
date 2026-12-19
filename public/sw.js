@@ -10,11 +10,11 @@ const BUILD_ID = '__PIGEON_BUILD__';
 const CACHE_NAME = `pigeon-${BUILD_ID}`;
 // The app's own files. They are fetched network-first so a reload always runs
 // the deployed code; the cache is only the offline fallback.
-const APP_FILES = ['/', '/index.html', '/style.css', '/app.js', '/crypto.js', '/keystore.js', '/manifest.json'];
+const APP_FILES = ['/', '/index.html', '/style.css', '/theme.js', '/app.js', '/crypto.js', '/keystore.js', '/manifest.json'];
 // The editor bundle, its stylesheets and the icons were previously missing, so
 // an offline launch rendered without a compose box.
 const STATIC_ASSETS = [
-  '/', '/index.html', '/style.css', '/app.js', '/crypto.js', '/keystore.js', '/manifest.json',
+  '/', '/index.html', '/style.css', '/theme.js', '/app.js', '/crypto.js', '/keystore.js', '/manifest.json',
   '/badge.png', '/favicon.png', '/apple-touch-icon.png', '/icon-192.png', '/icon-512.png',
   '/icon-maskable-192.png', '/icon-maskable-512.png', '/logo.png',
   '/vendor/marked.min.js', '/vendor/purify.min.js', '/vendor/Sortable.min.js',
