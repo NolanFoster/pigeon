@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { openAddTopic } from './helpers.js';
 
 test('card heading grows within the message header', async ({ page, request, baseURL }) => {
   const topic = `card-heading-${Date.now()}`;
@@ -6,6 +7,7 @@ test('card heading grows within the message header', async ({ page, request, bas
 
   await page.setViewportSize({ width: 960, height: 720 });
   await page.goto('/');
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
   await expect(page.locator('.topic-tab.active')).toContainText(topic);
@@ -53,6 +55,7 @@ for (const viewport of [
 
     await page.setViewportSize({ width: viewport.width, height: viewport.height });
     await page.goto('/');
+    await openAddTopic(page);
     await page.locator('#topic-input').fill(topic);
     await page.locator('#subscribe-btn').click();
     await expect(page.locator('.topic-tab.active')).toContainText(topic);

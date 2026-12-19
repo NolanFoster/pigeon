@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { openAddTopic } from './helpers.js';
 
 // Threads in the web UI: a person can reply to a message (X-Reply-To), a reply
 // links back to its parent, and an edit by someone else (X-Replaces) keeps
@@ -6,6 +7,7 @@ import { test, expect } from '@playwright/test';
 
 async function openTopic(page, topic) {
   await page.goto('/');
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
   await expect(page.locator('.topic-tab.active')).toContainText(topic);

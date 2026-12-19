@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { openAddTopic } from './helpers.js';
 import { readFileSync } from 'node:fs';
 
 // Topics live in localStorage and passphrases in IndexedDB, so clearing the
@@ -25,10 +26,12 @@ test('topics saved to a file come back after the browser is cleared', async ({ b
   await expect(page.locator('#settings-dialog')).toBeHidden();
   await expect(page.locator('#settings-btn')).toBeFocused();
 
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(plain);
   await page.locator('#subscribe-btn').click();
   await expect(page.locator('.topic-tab.active')).toContainText(plain);
 
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(secret);
   await page.locator('#e2ee-checkbox').check();
   await page.locator('#e2ee-passphrase').fill(passphrase);

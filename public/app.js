@@ -43,6 +43,9 @@ const state = {
   replyingTo: null,
   // True when the bottom composer drawer is open for a new message or reply.
   composeOpen: false,
+  // True while the "add a topic" form is opened from the + button. With no
+  // topics the form is always shown, since there is nothing else to see.
+  addTopicOpen: false,
 };
 
 // fetch() resolves for 4xx/5xx, so a bare `await fetch(...)` inside a try block
@@ -223,6 +226,11 @@ const settingsDialog = document.getElementById('settings-dialog');
 const settingsBtn = document.getElementById('settings-btn');
 const backupTopicsBtn = document.getElementById('backup-topics-btn');
 const restoreTopicsInput = document.getElementById('restore-topics-input');
+const subscribeForm = document.getElementById('subscribe-form');
+const addTopicBtn = document.getElementById('add-topic-btn');
+const topicMenuBtn = document.getElementById('topic-menu-btn');
+const topicMenu = document.getElementById('topic-menu');
+const tagFilterSlot = document.getElementById('tag-filter-slot');
 
 // Keep a bounded local copy of server history so subscribed topics remain
 // useful when the PWA starts without a network connection. Encrypted messages
@@ -381,7 +389,10 @@ function confirmDialog({ title, body, confirmLabel = 'Confirm', cancelLabel = 'C
   confirmBtn.classList.toggle('btn-danger', destructive);
   confirmBtn.classList.toggle('btn-primary', !destructive);
 
-  const opener = document.activeElement;
+  // An item in the ⋯ topic menu is hidden once the menu closes, so focus goes
+  // back to the menu's button instead.
+  const active = document.activeElement;
+  const opener = active && active.closest && active.closest('.topic-menu') ? topicMenuBtn : active;
 
   return new Promise((resolve) => {
     const finish = (result) => {
@@ -549,6 +560,14 @@ document.addEventListener('click', (e) => {
       break;
     case 'connect-agent':
       connectAgentToActiveTopic();
+      break;
+    case 'toggle-add-topic':
+      if (state.addTopicOpen) closeAddTopic({ restoreFocus: true });
+      else openAddTopic();
+      break;
+    case 'toggle-topic-menu':
+      if (topicMenu.hidden) openTopicMenu();
+      else closeTopicMenu({ restoreFocus: true });
       break;
     case 'open-settings':
       openSettings();
@@ -739,7 +758,7 @@ async function init() {
   // subscribe shortcut immediately ready for input even while the service
   // worker is being installed or updated.
   const launchAction = new URLSearchParams(location.search).get('action');
-  if (launchAction === 'subscribe') topicInput.focus();
+  if (launchAction === 'subscribe') openAddTopic();
 
   // Push cleanup that shouldn't hold up the rest of startup, but has to run in
   // order: a resumed teardown may queue work that the retry pass then picks up.
@@ -921,6 +940,8 @@ subscribeBtn.addEventListener('click', async () => {
   }
 
   topicInput.value = '';
+  state.addTopicOpen = false;
+  syncSubscribeForm();
   if (e2eePassphrase) e2eePassphrase.value = '';
   if (e2eeCheckbox) {
     e2eeCheckbox.checked = false;
@@ -975,6 +996,106 @@ async function subscribeToTopic(topic, opts) {
 topicInput.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') subscribeBtn.click();
 });
+
+// The add-topic form is the first-run screen. Once there are topics it folds
+// behind the + at the start of the topic row, so messages get the screen
+// (content first; the same pattern as ntfy's "Subscribe to topic" button).
+function syncSubscribeForm() {
+  const hasTopics = state.topics.length > 0;
+  if (!hasTopics) state.addTopicOpen = false;
+  subscribeForm.hidden = hasTopics && !state.addTopicOpen;
+  subscribeForm.classList.toggle('is-popover', hasTopics);
+  addTopicBtn.setAttribute('aria-expanded', hasTopics && state.addTopicOpen ? 'true' : 'false');
+  addTopicBtn.classList.toggle('is-open', hasTopics && state.addTopicOpen);
+  document.body.classList.toggle('has-topics', hasTopics);
+}
+
+function openAddTopic() {
+  closeTopicMenu();
+  state.addTopicOpen = true;
+  syncSubscribeForm();
+  topicInput.focus();
+}
+
+function closeAddTopic({ restoreFocus = false } = {}) {
+  if (!state.addTopicOpen) return;
+  state.addTopicOpen = false;
+  setTopicError('');
+  syncSubscribeForm();
+  if (restoreFocus && !addTopicBtn.closest('[hidden]')) addTopicBtn.focus();
+}
+
+subscribeForm.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && state.addTopicOpen) {
+    e.preventDefault();
+    closeAddTopic({ restoreFocus: true });
+  }
+});
+
+// Per-topic actions (share link, connect agent, clear) live in one overflow
+// menu instead of a row of four buttons above the messages.
+function topicMenuItems() {
+  return Array.from(topicMenu.querySelectorAll('button')).filter(b => !b.hidden);
+}
+
+function openTopicMenu() {
+  topicMenu.hidden = false;
+  topicMenuBtn.setAttribute('aria-expanded', 'true');
+  const first = topicMenuItems()[0];
+  if (first) first.focus();
+}
+
+function closeTopicMenu({ restoreFocus = false } = {}) {
+  if (topicMenu.hidden) return;
+  topicMenu.hidden = true;
+  topicMenuBtn.setAttribute('aria-expanded', 'false');
+  if (restoreFocus) topicMenuBtn.focus();
+}
+
+// An item's own handler runs first (it's bound to the button); the menu then
+// closes. Deferred so a confirm dialog opened by the item keeps focus.
+topicMenu.addEventListener('click', (e) => {
+  if (!e.target.closest('button')) return;
+  setTimeout(() => closeTopicMenu({ restoreFocus: topicMenu.contains(document.activeElement) }), 0);
+});
+
+topicMenu.addEventListener('keydown', (e) => {
+  const items = topicMenuItems();
+  const idx = items.indexOf(document.activeElement);
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    closeTopicMenu({ restoreFocus: true });
+  } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    const step = e.key === 'ArrowDown' ? 1 : -1;
+    const next = items[(idx + step + items.length) % items.length];
+    if (next) next.focus();
+  } else if (e.key === 'Tab') {
+    closeTopicMenu();
+  }
+});
+
+document.addEventListener('pointerdown', (e) => {
+  if (!topicMenu.hidden && !e.target.closest('.topic-menu-wrap')) closeTopicMenu();
+});
+
+// Chip rows scroll sideways on one line. A mouse wheel only scrolls
+// vertically, so translate it while the pointer is over a row that overflows.
+function scrollSidewaysOnWheel(el) {
+  el.addEventListener('wheel', (e) => {
+    if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+    if (el.scrollWidth <= el.clientWidth) return;
+    e.preventDefault();
+    el.scrollLeft += e.deltaY;
+  }, { passive: false });
+}
+scrollSidewaysOnWheel(topicTabs.parentElement);
+tagFilterSlot.addEventListener('wheel', (e) => {
+  const row = e.target.closest('.tags-chips-container');
+  if (!row || Math.abs(e.deltaX) > Math.abs(e.deltaY) || row.scrollWidth <= row.clientWidth) return;
+  e.preventDefault();
+  row.scrollLeft += e.deltaY;
+}, { passive: false });
 
 if (e2eeCheckbox) {
   const updateE2eeUi = () => {
@@ -1576,6 +1697,7 @@ function selectTopic(topic) {
   }
   state.activeTopic = topic;
   state.unreadCounts[topic] = 0;
+  if (changed) closeTopicMenu();
   topicsSection.hidden = false;
   messagesSection.hidden = false;
   const shareBtn = document.getElementById('share-topic-btn');
@@ -1750,6 +1872,7 @@ function buildTopicTab(topic) {
 
 function renderTopicTabs() {
   if (backupTopicsBtn) backupTopicsBtn.hidden = state.topics.length === 0;
+  syncSubscribeForm();
   if (state.topics.length === 0) {
     topicsSection.hidden = true;
     topicTabs.replaceChildren();
@@ -1768,6 +1891,16 @@ function renderTopicTabs() {
 
   initTopicSortable();
   renderConnectionStatus();
+  // The row scrolls sideways, so keep the selected topic in view.
+  const activeTab = topicTabs.querySelector('.topic-tab.active');
+  if (activeTab) {
+    const row = topicTabs.parentElement;
+    const left = activeTab.offsetLeft - row.offsetLeft;
+    if (left < row.scrollLeft) row.scrollLeft = left;
+    else if (left + activeTab.offsetWidth > row.scrollLeft + row.clientWidth) {
+      row.scrollLeft = left + activeTab.offsetWidth - row.clientWidth;
+    }
+  }
 }
 
 // Keyboard support for the tablist: arrows move focus, Alt+arrows reorder
@@ -2410,27 +2543,59 @@ function buildFilterRow(uniqueTags) {
   const chipTags = Array.from(new Set([...uniqueTags, ...active])).sort();
   if (chipTags.length === 0) return null;
 
+  // One sideways-scrolling line of filter chips (Material's guidance for
+  // filter chips on small screens) instead of a block that wraps over the
+  // messages. Selected tags come first so they're always in view.
+  chipTags.sort((a, b) => (active.has(b) ? 1 : 0) - (active.has(a) ? 1 : 0));
   const row = document.createElement('div');
   row.className = 'tags-row';
   const label = document.createElement('span');
-  label.className = 'tags-label';
+  label.className = 'tags-label visually-hidden';
   label.id = 'tags-row-label';
-  label.textContent = 'Filter by tag:';
+  label.textContent = 'Filter by tag';
   const chips = document.createElement('div');
   chips.className = 'tags-chips-container';
   chips.setAttribute('role', 'group');
   chips.setAttribute('aria-labelledby', 'tags-row-label');
-  for (const t of chipTags) chips.appendChild(buildTagChip(t, active.has(t)));
   if (active.size > 0) {
     const clear = document.createElement('button');
     clear.type = 'button';
     clear.className = 'btn btn-tertiary clear-filter-btn';
     clear.dataset.action = 'clear-filter';
     clear.textContent = 'Clear';
+    clear.setAttribute('aria-label', 'Clear tag filter');
     chips.appendChild(clear);
   }
+  for (const t of chipTags) chips.appendChild(buildTagChip(t, active.has(t)));
   row.append(label, chips);
   return row;
+}
+
+let filterRowActiveSig = '';
+
+// The filter row sits in the header beside the topic menu, not in the list.
+// Focus on a chip that gets rebuilt moves to its replacement.
+function setFilterRow(row) {
+  const current = tagFilterSlot.firstElementChild;
+  if (current === row) return;
+  const focused = current && current.contains(document.activeElement) ? document.activeElement : null;
+  const scroll = current ? current.querySelector('.tags-chips-container')?.scrollLeft || 0 : 0;
+  tagFilterSlot.replaceChildren(...(row ? [row] : []));
+  if (!row) return;
+  // Selected tags and Clear move to the front, so after a selection change
+  // start the strip at the front where they are; otherwise keep the place.
+  const activeSig = getActiveFilterTags().join('\n');
+  const selectionChanged = activeSig !== filterRowActiveSig;
+  filterRowActiveSig = activeSig;
+  const strip = row.querySelector('.tags-chips-container');
+  if (strip) strip.scrollLeft = selectionChanged ? 0 : scroll;
+  if (focused) {
+    const sel = focused.dataset.tag
+      ? `[data-tag="${cssValue(focused.dataset.tag)}"]`
+      : `[data-action="${cssValue(focused.dataset.action || '')}"]`;
+    const next = row.querySelector(sel) || row.querySelector('button');
+    if (next) next.focus({ preventScroll: true });
+  }
 }
 
 function getFilterRow(uniqueTags) {
@@ -2471,7 +2636,7 @@ function buildEmptyState(kind, topic) {
     wrap.append(title, hint);
   } else {
     title.textContent = 'Listening for messages';
-    hint.textContent = 'Tap + to compose a message or send one via HTTP:';
+    hint.textContent = 'Tap the message button to write one, or send one via HTTP:';
     const cmd = document.createElement('code');
     cmd.className = 'empty-state-cmd';
     cmd.textContent = `curl -d "Hello!" ${location.origin}/${topic}`;
@@ -2497,6 +2662,7 @@ function renderMessages() {
   if (!topic) {
     messageEls.clear();
     desired.push(getEmptyState('no-topic'));
+    tagFilterSlot.replaceChildren();
     reconcileChildren(messagesList, desired);
     if (clearCompletedBtn) clearCompletedBtn.hidden = true;
     placeCompose();
@@ -2526,8 +2692,7 @@ function renderMessages() {
     });
   }
 
-  const filterRow = getFilterRow(uniqueTags);
-  if (filterRow) desired.push(filterRow);
+  setFilterRow(getFilterRow(uniqueTags));
 
   const visible = new Set();
   for (const msg of msgs) {

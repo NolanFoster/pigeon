@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { openAddTopic } from './helpers.js';
 import crypto from 'node:crypto';
 
 // The MCP endpoint is plain HTTP (stateless Streamable HTTP), so these specs
@@ -328,6 +329,7 @@ test('a person ticking a box in an agent task keeps the agent, its claim and its
   await ok(request, baseURL, topic, 'claim_task', { id, author: 'A' });
 
   await page.goto('/');
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
   const card = page.locator('.message-card').filter({ has: page.locator('.msg-title', { hasText: 'Checklist' }) });
@@ -443,6 +445,7 @@ test('tasks tagged human can only be ticked by a person', async ({ page, request
 
   // A person ticks it in the web app: done, with no completed_by.
   await page.goto('/');
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
   const card = page.locator('.message-card').filter({ has: page.locator('.msg-title', { hasText: 'Approve: deploy v2' }) });

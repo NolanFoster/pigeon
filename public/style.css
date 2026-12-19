@@ -357,6 +357,40 @@ header {
   margin-bottom: 2rem;
 }
 
+/* Once there are topics the header shrinks to one slim row, so the screen
+   goes to messages rather than branding. */
+body.has-topics header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+  min-height: 44px;
+  text-align: left;
+}
+
+body.has-topics header h1 {
+  font-size: 1.35rem;
+  justify-content: flex-start;
+  gap: 0.4rem;
+}
+
+body.has-topics .logo {
+  height: 1.75rem;
+}
+
+body.has-topics .subtitle {
+  display: none;
+}
+
+body.has-topics .settings-btn {
+  position: static;
+  width: 40px;
+  height: 40px;
+  border-color: transparent;
+  background: none;
+}
+
 /* Settings live behind one button so the main screen stays on topics and
    messages. */
 .settings-btn {
@@ -455,6 +489,7 @@ header h1 {
 
 .subscribe-form {
   margin-bottom: 2rem;
+  position: relative;
   background: var(--color-surface);
   padding: 1.25rem;
   border-radius: var(--radius-lg);
@@ -572,31 +607,86 @@ button {
   background: color-mix(in srgb, var(--color-accent-green) 28%, transparent);
 }
 
-.topics-header {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  gap: 0.75rem;
-  flex-wrap: wrap;
-  margin-bottom: 1rem;
-}
-
-.topics-header-actions {
+/* One line: + (add a topic), the topics, and the connection status. The
+   topics scroll sideways instead of wrapping onto more lines. */
+.topics-bar {
   display: flex;
   align-items: center;
-  gap: 0.75rem;
-  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
 }
 
-.topics-header h2 {
-  font-size: 1.1rem;
+.add-topic-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  border: 1px dashed color-mix(in srgb, var(--color-primary) 60%, var(--color-border));
+  color: var(--color-primary);
+  background: none;
+  transition: background var(--dur-fast) var(--ease-out),
+              transform var(--dur-fast) var(--ease-out);
+}
+
+.add-topic-btn:hover {
+  background: color-mix(in srgb, var(--color-primary) 12%, transparent);
+}
+
+.add-topic-btn.is-open {
+  border-style: solid;
+  background: color-mix(in srgb, var(--color-primary) 15%, transparent);
+}
+
+.add-topic-btn.is-open svg {
+  transform: rotate(45deg);
+}
+
+.add-topic-btn svg {
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+
+.topic-tabs-scroller {
+  flex: 1;
+  min-width: 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  /* Room for the active tab's slight scale-up and its focus ring. */
+  padding: 4px 2px;
+  margin: -4px 0;
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 1.5rem), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 1.5rem), transparent);
+}
+
+.topic-tabs-scroller::-webkit-scrollbar {
+  display: none;
 }
 
 .topic-tabs {
   display: flex;
   gap: 0.5rem;
-  flex-wrap: wrap;
-  margin-bottom: 1rem;
+  flex-wrap: nowrap;
+  width: max-content;
+  padding-right: 1.5rem;
+}
+
+.topic-tab {
+  flex: none;
+}
+
+.topics-bar .connection-status {
+  flex: none;
+  white-space: nowrap;
+}
+
+/* The add-topic form, opened from + once topics exist: a compact card right
+   under the topic row. */
+.subscribe-form.is-popover {
+  margin-bottom: 0.75rem;
+  padding: 1rem;
 }
 
 /* A tab is a wrapper holding two sibling buttons. The remove control used to be
@@ -675,6 +765,35 @@ button {
   background: color-mix(in srgb, currentColor 12%, transparent);
 }
 
+/* × shows on the selected topic. Other topics show it on hover (mouse) and
+   leave it out on touch screens, where the row should stay short; tap a
+   topic first to unsubscribe from it. */
+.topic-tab:not(.active) .remove {
+  opacity: 0;
+  min-width: 28px;
+  padding: 0 0.6rem 0 0;
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+
+.topic-tab:not(.active):hover .remove,
+.topic-tab:not(.active):focus-within .remove {
+  opacity: 1;
+}
+
+.topic-tab:not(.active) .topic-tab-select {
+  padding-right: 0;
+}
+
+@media (hover: none) {
+  .topic-tab:not(.active) .remove {
+    display: none;
+  }
+  .topic-tab:not(.active) .topic-tab-select {
+    padding-right: 1rem;
+    border-radius: var(--radius-pill);
+  }
+}
+
 .unread-badge {
   display: inline-block;
   background: var(--color-error);
@@ -686,14 +805,88 @@ button {
   vertical-align: middle;
 }
 
+/* One line above the messages: the tag filters (scrolling sideways) and the
+   ⋯ menu that holds the topic's actions. */
 .messages-header {
   display: flex;
-  justify-content: flex-end;
-  margin-bottom: 0.5rem;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 0.75rem;
 }
 
-.clear-btn {
-  font-size: 0.8rem;
+.messages-header .offline-history-notice {
+  flex-basis: 100%;
+}
+
+.tag-filter-slot {
+  flex: 1;
+  min-width: 0;
+}
+
+.topic-menu-wrap {
+  position: relative;
+  flex: none;
+  margin-left: auto;
+}
+
+.topic-menu-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  color: var(--color-text-secondary);
+}
+
+.topic-menu-btn:hover,
+.topic-menu-btn[aria-expanded="true"] {
+  background: var(--color-tab-bg);
+  color: var(--color-text);
+}
+
+.topic-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 40;
+  min-width: 13rem;
+  padding: 0.35rem;
+  display: flex;
+  flex-direction: column;
+  background: var(--color-surface);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg);
+}
+
+.topic-menu[hidden] {
+  display: none;
+}
+
+.topic-menu-item {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 0.5rem 0.85rem;
+  border-radius: calc(var(--radius-md) - 4px);
+  font-size: 0.9rem;
+  text-align: left;
+  color: var(--color-text);
+}
+
+.topic-menu-item:hover,
+.topic-menu-item:focus-visible {
+  background: var(--color-tab-bg);
+}
+
+.topic-menu-item.is-destructive {
+  color: var(--color-error);
+}
+
+.topic-menu-item[hidden] {
+  display: none;
 }
 
 .messages-list {
@@ -1291,10 +1484,14 @@ button.msg-reply-ref:focus-visible {
   }
 }
 
-.tag-chip:hover {
-  background: var(--color-primary);
-  color: var(--color-bg);
-  transform: translateY(-1px);
+/* Hover only where there is a real pointer: on a phone a tapped chip keeps
+   :hover and would look selected. */
+@media (hover: hover) {
+  .tag-chip:hover {
+    background: var(--color-primary);
+    color: var(--color-bg);
+    transform: translateY(-1px);
+  }
 }
 
 /* Selected filter chip — persistent version of the hover state. */
@@ -1314,9 +1511,7 @@ button.msg-reply-ref:focus-visible {
 .tags-row {
   display: flex;
   align-items: center;
-  gap: 0.75rem;
-  margin-bottom: 0.75rem;
-  padding: 0 0.5rem;
+  min-width: 0;
 }
 
 .tags-label {
@@ -1328,11 +1523,28 @@ button.msg-reply-ref:focus-visible {
 
 .tags-chips-container {
   display: flex;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 0.4rem;
+  min-width: 0;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+  padding: 2px 1.5rem 2px 2px;
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 1.5rem), transparent);
+  mask-image: linear-gradient(to right, #000 calc(100% - 1.5rem), transparent);
+}
+
+.tags-chips-container::-webkit-scrollbar {
+  display: none;
+}
+
+.tags-chips-container .tag-chip {
+  flex: none;
+  white-space: nowrap;
 }
 
 .clear-filter-btn {
+  flex: none;
   font-size: 0.8rem;
   align-self: center;
 }
@@ -1781,9 +1993,11 @@ button.msg-reply-ref:focus-visible {
     padding: 0.85rem 1rem;
     padding-bottom: max(1rem, env(safe-area-inset-bottom));
   }
-  .topics-header { flex-direction: column; gap: 0.5rem; align-items: flex-start; }
   .input-group { flex-direction: column; }
   .input-group button { width: 100%; }
+  .subscribe-form.is-popover .input-group { flex-direction: row; }
+  .subscribe-form.is-popover .input-group input { min-width: 0; }
+  .subscribe-form.is-popover .input-group button { width: auto; }
 }
 
 /* Toast UI Editor custom tweaks */

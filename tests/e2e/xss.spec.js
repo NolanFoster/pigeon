@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { openAddTopic } from './helpers.js';
 
 // XSS regression suite. Each test publishes an attacker-shaped payload that
 // would have executed before the security review and asserts the browser does
@@ -23,6 +24,7 @@ test('markdown script tag is sanitized (C1)', async ({ page, request, baseURL })
   const topic = `xss-markdown-${Date.now()}`;
   await withAlertSpy(page);
   await page.goto('/');
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
   await expect(page.locator('.topic-tab.active')).toContainText(topic);
@@ -45,6 +47,7 @@ test('javascript: link in markdown is blocked (C2)', async ({ page, request, bas
   const topic = `xss-jslink-${Date.now()}`;
   await withAlertSpy(page);
   await page.goto('/');
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
   await expect(page.locator('.topic-tab.active')).toContainText(topic);
@@ -77,6 +80,7 @@ test('tag-value breakout is escaped (C3)', async ({ page, request, baseURL }) =>
   const topic = `xss-tag-${Date.now()}`;
   await withAlertSpy(page);
   await page.goto('/');
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
   await expect(page.locator('.topic-tab.active')).toContainText(topic);
@@ -104,6 +108,7 @@ test('X-Image attribute injection is escaped (C4)', async ({ page, request, base
   const topic = `xss-image-${Date.now()}`;
   await withAlertSpy(page);
   await page.goto('/');
+  await openAddTopic(page);
   await page.locator('#topic-input').fill(topic);
   await page.locator('#subscribe-btn').click();
   await expect(page.locator('.topic-tab.active')).toContainText(topic);
