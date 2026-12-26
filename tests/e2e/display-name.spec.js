@@ -99,15 +99,17 @@ test('rename stores a device-local name and a version 2 backup round-trips it', 
   expect(restored.displayName).toBe(name);
   expect(restored.idb).toBe(name);
 
+  await second.close();
+
   // A version 1 file with no displayName still restores, and does not invent a name.
-  await fresh.evaluate(() => {
-    localStorage.removeItem('pigeon_topics');
-    localStorage.removeItem('pigeon_topic_meta');
-  });
-  await fresh.reload();
+  // A fresh context: clearing storage in a live page races the app rewriting
+  // pigeon_topics from memory.
+  const third = await browser.newContext();
+  const v1Page = await third.newPage();
   const v1Name = `v1-topic-${stamp}`;
-  await fresh.locator('#settings-btn').click();
-  await fresh.locator('#restore-topics-input').setInputFiles({
+  await v1Page.goto(baseURL);
+  await v1Page.locator('#settings-btn').click();
+  await v1Page.locator('#restore-topics-input').setInputFiles({
     name: 'v1.json',
     mimeType: 'application/json',
     buffer: Buffer.from(JSON.stringify({
@@ -117,7 +119,12 @@ test('rename stores a device-local name and a version 2 backup round-trips it', 
       topics: [{ name: v1Name }],
     })),
   });
-  await expect(fresh.locator('.toast', { hasText: 'Restored 1 topic.' })).toBeVisible();
-  await expect(fresh.locator('.topic-tab .topic-tab-label')).toHaveText(v1Name);
-  await second.close();
+  await expect(v1Page.locator('.toast', { hasText: 'Restored 1 topic.' })).toBeVisible();
+  await expect(v1Page.locator('.topic-tab .topic-tab-label')).toHaveText(v1Name);
+  const v1Meta = await v1Page.evaluate((id) => {
+    const meta = JSON.parse(localStorage.getItem('pigeon_topic_meta') || '{}')[id];
+    return meta && meta.displayName;
+  }, v1Name);
+  expect(v1Meta).toBeFalsy();
+  await third.close();
 });
