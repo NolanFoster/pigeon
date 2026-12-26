@@ -42,7 +42,7 @@ curl -H "X-Markdown: 1" \
 
 | Header | Description | Default | Limit |
 |--------|-------------|---------|-------|
-| `X-Title` | Message title | Topic name | 1024 bytes |
+| `X-Title` | Message title. The shade uses this, else the first line of the message, else "New message". Never the topic id. | — | 1024 bytes |
 | `X-Priority` | 1 (min) to 5 (max) | 3 | 1–5 |
 | `X-Tags` | Comma-separated tags | — | 512 bytes (combined) |
 | `X-Click` | URL to open on notification click | — | — |
@@ -57,6 +57,12 @@ curl -H "X-Markdown: 1" \
 > characters): `disk2 backup failed`, not `Pigeon` or the topic name. The body
 > is one supporting detail. Priority 5 still breaks quiet hours and
 > skip-collapse; it will not stop the summarizer from condensing a vague title.
+
+A subscribed browser can name a topic on that device only (topic menu → Rename).
+The tab and that device's notifications use the name when the publisher sent no
+title. The name is not a header — a publisher cannot set it — and the topic id
+stays the publish address. Copy topic id is in the same menu. A topics backup
+(version 2) includes the name; a version 1 backup still restores.
 
 Tags are stored normalized: each tag is trimmed and they are joined by a bare
 comma, so `X-Tags: a, b` reads back as `"a,b"`. Split on `,` and trim.

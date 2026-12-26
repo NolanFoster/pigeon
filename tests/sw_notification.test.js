@@ -569,3 +569,151 @@ test('reportEngagement with no topic or id does nothing', async () => {
   assert.equal(calls.fetches.length, 0);
   assert.equal(calls.queuedEngagement.length, 0);
 });
+
+// ---------------------------------------------------------------------------
+// #102 local display name: the shade never shows the topic id
+// ---------------------------------------------------------------------------
+
+test('buildPlaintext: empty message omits the body and does not use the topic id', () => {
+  const { sandbox } = loadSW();
+  const n = sandbox.buildPlaintext({ topic: 'capability-url-secret', id: 'msg-1', message: '', priority: 3 });
+  assert.equal(n.title, 'New message');
+  assert.equal(n.body, undefined);
+  assert.equal(n.topic, 'capability-url-secret');
+  assert.ok(!n.title.includes('capability-url-secret'));
+});
+
+test('genericEncrypted: title is New encrypted message, never the topic id', () => {
+  const { sandbox } = loadSW();
+  const n = sandbox.genericEncrypted({ topic: 'capability-url-secret', id: 'msg-1', priority: 5 });
+  assert.equal(n.title, 'New encrypted message');
+  assert.equal(n.body, 'New encrypted message');
+  assert.equal(n.placeholder, true);
+  assert.ok(!n.title.includes('capability-url-secret'));
+  assert.ok(!String(n.body).includes('capability-url-secret'));
+});
+
+test('push: empty plaintext does not put the topic id in the title or body', async () => {
+  const { calls, listeners } = loadSW();
+  await firePush(listeners, { topic: 'capability-url-secret', id: 'msg-1', message: '', priority: 3 });
+  assert.equal(calls.shown.length, 1);
+  assert.equal(calls.shown[0].title, 'New message');
+  assert.equal(calls.shown[0].options.body, undefined);
+  assert.ok(!calls.shown[0].title.includes('capability-url-secret'));
+});
+
+test('push: thin encrypted placeholder does not use the topic id or the display name', async () => {
+  const { calls, listeners } = loadSW({
+    keystore: { getTopicDisplayName: async () => 'Backups' },
+  });
+  await firePush(listeners, {
+    encrypted: true,
+    topic: 'capability-url-secret',
+    id: 'msg-1',
+    priority: 5,
+  });
+  assert.equal(calls.shown[0].title, 'New encrypted message');
+  assert.equal(calls.shown[0].options.body, 'New encrypted message');
+  assert.ok(!calls.shown[0].title.includes('capability-url-secret'));
+  assert.ok(!calls.shown[0].title.includes('Backups'));
+});
+
+test('push: untitled plaintext uses the device display name as the title', async () => {
+  const { calls, listeners } = loadSW({
+    keystore: { getTopicDisplayName: async () => '  Backups  ' },
+  });
+  await firePush(listeners, {
+    topic: 'capability-url-secret',
+    id: 'msg-9',
+    message: 'disk2 needs attention',
+    priority: 3,
+  });
+  assert.equal(calls.shown[0].title, 'Backups');
+  assert.equal(calls.shown[0].options.body, 'disk2 needs attention');
+  assert.ok(!calls.shown[0].title.includes('capability-url-secret'));
+  assert.ok(!String(calls.shown[0].options.body).includes('capability-url-secret'));
+});
+
+test('push: a publisher title wins over the display name', async () => {
+  const { calls, listeners } = loadSW({
+    keystore: { getTopicDisplayName: async () => 'Backups' },
+  });
+  await firePush(listeners, {
+    topic: 'capability-url-secret',
+    id: 'msg-9',
+    title: 'Disk alert',
+    message: 'disk2 needs attention',
+    priority: 4,
+  });
+  assert.equal(calls.shown[0].title, 'Disk alert');
+  assert.equal(calls.shown[0].options.body, 'disk2 needs attention');
+});
+
+test('push: display name titles an empty plaintext and still omits the topic id', async () => {
+  const { calls, listeners } = loadSW({
+    keystore: { getTopicDisplayName: async () => 'Backups' },
+  });
+  await firePush(listeners, {
+    topic: 'capability-url-secret',
+    id: 'msg-9',
+    message: '   ',
+    priority: 2,
+  });
+  assert.equal(calls.shown[0].title, 'Backups');
+  assert.equal(calls.shown[0].options.body, undefined);
+});
+
+test('push: a display name with a newline is ignored', async () => {
+  const { calls, listeners } = loadSW({
+    keystore: { getTopicDisplayName: async () => 'Backups\nsecret' },
+  });
+  await firePush(listeners, {
+    topic: 'capability-url-secret',
+    id: 'msg-9',
+    message: '',
+    priority: 3,
+  });
+  assert.equal(calls.shown[0].title, 'New message');
+  assert.equal(calls.shown[0].options.body, undefined);
+});
+
+test('push: display name is truncated to 50 graphemes', async () => {
+  const { calls, listeners } = loadSW({
+    keystore: { getTopicDisplayName: async () => '🔔'.repeat(60) },
+  });
+  await firePush(listeners, {
+    topic: 'alerts',
+    id: 'msg-9',
+    message: 'hi',
+    priority: 3,
+  });
+  assert.equal(calls.shown[0].title, '🔔'.repeat(50));
+  assert.equal(calls.shown[0].options.body, 'hi');
+});
+
+test('push: a display-name lookup failure does not fall back to the topic id', async () => {
+  const { calls, listeners } = loadSW({
+    keystore: { getTopicDisplayName: async () => { throw new Error('IDB blocked'); } },
+  });
+  await firePush(listeners, {
+    topic: 'capability-url-secret',
+    id: 'msg-9',
+    message: '',
+    priority: 3,
+  });
+  assert.equal(calls.shown[0].title, 'New message');
+  assert.equal(calls.shown[0].options.body, undefined);
+});
+
+test('push: a payload displayName cannot set the shade title', async () => {
+  const { calls, listeners } = loadSW();
+  await firePush(listeners, {
+    topic: 'alerts',
+    id: 'msg-9',
+    message: 'hello',
+    displayName: 'Injected',
+    priority: 3,
+  });
+  assert.notEqual(calls.shown[0].title, 'Injected');
+  assert.equal(calls.shown[0].title, 'hello');
+});

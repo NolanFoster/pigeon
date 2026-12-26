@@ -1,7 +1,10 @@
 /* global Sortable, PigeonCrypto, PigeonKeystore, PigeonTheme */
 const state = {
   topics: JSON.parse(localStorage.getItem('pigeon_topics') || '[]'),
-  // topicMeta[name] = { e2ee, salt, iter } — encryption config persisted alongside topics
+  // topicMeta[name] = { e2ee, salt, iter, displayName } — encryption config and
+  // the device-local name (#102), persisted alongside topics. The name is also
+  // written to IndexedDB so the service worker can title a toast without the
+  // topic id. The server never sees it.
   topicMeta: JSON.parse(localStorage.getItem('pigeon_topic_meta') || '{}'),
   // topicKeys[name] = CryptoKey for encrypting outgoing messages with meta.salt/iter
   topicKeys: {},
@@ -75,6 +78,51 @@ function isValidTopicName(topic) {
     && topic.length >= 1
     && topic.length <= 64
     && /^[a-zA-Z0-9_-]+$/.test(topic);
+}
+
+// Lock-screen title budget (#102). Count graphemes so an emoji name is not
+// rejected for being "long" in UTF-16 units, and is not allowed to overflow
+// the shade title the service worker truncates to the same limit.
+const DISPLAY_NAME_MAX = 50;
+
+function graphemeCount(text) {
+  if (typeof Intl !== 'undefined' && Intl.Segmenter) {
+    let n = 0;
+    for (const _seg of new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text)) n += 1;
+    return n;
+  }
+  return Array.from(text).length;
+}
+
+// A stored name is trimmed, non-empty, at most 50 graphemes, and has no
+// newlines. Anything else is "no name" — never a reason to show the topic id.
+function validateDisplayName(raw) {
+  if (typeof raw !== 'string') return { ok: false, reason: 'Enter a name.' };
+  if (/[\r\n]/.test(raw)) return { ok: false, reason: "Names can't include a line break." };
+  const name = raw.trim();
+  if (!name) return { ok: false, reason: 'Enter a name.' };
+  if (graphemeCount(name) > DISPLAY_NAME_MAX) {
+    return { ok: false, reason: `Names can be at most ${DISPLAY_NAME_MAX} characters.` };
+  }
+  return { ok: true, name };
+}
+
+function topicDisplayName(topic) {
+  const meta = state.topicMeta[topic];
+  if (!meta) return null;
+  const named = validateDisplayName(meta.displayName || '');
+  return named.ok ? named.name : null;
+}
+
+// What a person should see or hear. The topic id remains the address.
+function topicLabel(topic) {
+  return topicDisplayName(topic) || topic;
+}
+
+function displayNameFromBackup(entry) {
+  if (!entry || typeof entry.displayName !== 'string') return undefined;
+  const named = validateDisplayName(entry.displayName);
+  return named.ok ? named.name : undefined;
 }
 
 // Loads stored passphrase from IDB, caches it for per-envelope decryption,
@@ -222,6 +270,10 @@ const connectionStatusEl = document.getElementById('connection-status');
 const unlockDialog = document.getElementById('unlock-dialog');
 const unlockForm = document.getElementById('unlock-form');
 const unlockPassphrase = document.getElementById('unlock-passphrase');
+const renameDialog = document.getElementById('rename-dialog');
+const renameForm = document.getElementById('rename-form');
+const renameInput = document.getElementById('rename-input');
+const renameError = document.getElementById('rename-error');
 const settingsDialog = document.getElementById('settings-dialog');
 const settingsBtn = document.getElementById('settings-btn');
 const backupTopicsBtn = document.getElementById('backup-topics-btn');
@@ -558,6 +610,12 @@ document.addEventListener('click', (e) => {
     case 'share-topic':
       shareActiveTopic();
       break;
+    case 'rename-topic':
+      renameActiveTopic();
+      break;
+    case 'copy-topic-id':
+      copyActiveTopicId();
+      break;
     case 'connect-agent':
       connectAgentToActiveTopic();
       break;
@@ -847,6 +905,9 @@ async function init() {
 
   state.topics.forEach(topic => connectTopic(topic));
   renderTopicTabs();
+  // Heal IndexedDB if a name survived in localStorage without its keystore row
+  // (the worker cannot read localStorage). Rename and restore already write both.
+  syncDisplayNamesToKeystore();
 
   // handleLaunchURL already selected ?topic= (or subscribed it) above; only
   // fall back to the first topic when nothing was selected.
@@ -958,7 +1019,6 @@ async function subscribeToTopic(topic, opts) {
   try {
     if (opts && opts.e2ee) {
       state.topicMeta[topic] = { e2ee: true, salt: opts.salt, iter: opts.iter };
-      saveTopicMeta();
       // A restored backup can carry an encrypted topic without its passphrase;
       // the topic then shows locked and the existing Unlock flow asks for it.
       if (opts.passphrase) {
@@ -971,6 +1031,13 @@ async function subscribeToTopic(topic, opts) {
         await loadTopicKey(topic);
       }
     }
+    const restoredName = opts ? displayNameFromBackup(opts) : undefined;
+    if (restoredName) {
+      if (!state.topicMeta[topic]) state.topicMeta[topic] = {};
+      state.topicMeta[topic].displayName = restoredName;
+    }
+    if ((opts && opts.e2ee) || restoredName) saveTopicMeta();
+    if (restoredName) await PigeonKeystore.putTopicDisplayName(topic, restoredName);
 
     connectTopic(topic);
     if (state.pushEnabled && state.pushSubscription) {
@@ -986,11 +1053,12 @@ async function subscribeToTopic(topic, opts) {
     localStorage.setItem('pigeon_topics', JSON.stringify(state.topics));
     saveTopicMeta();
     PigeonKeystore.deleteTopicKey(topic).catch(() => {});
+    PigeonKeystore.deleteTopicDisplayName(topic).catch(() => {});
     console.error('subscribeToTopic failed:', err);
     toastError(`Couldn't subscribe to ${topic}: ${err && err.message ? err.message : err}`);
     throw err;
   }
-  announce(`Subscribed to ${topic}`);
+  announce(`Subscribed to ${topicLabel(topic)}`);
 }
 
 topicInput.addEventListener('keydown', (e) => {
@@ -1255,7 +1323,10 @@ buildThemeControls();
 // ---------------------------------------------------------------------------
 
 const TOPIC_BACKUP_KIND = 'pigeon-topics';
-const TOPIC_BACKUP_VERSION = 1;
+// Version 2 adds an optional device-local displayName. Version 1 files still
+// restore; a version 2 file without the field is a topic with no name.
+const TOPIC_BACKUP_VERSION = 2;
+const TOPIC_BACKUP_READ_VERSIONS = new Set([1, 2]);
 // PBKDF2 iteration bounds for a restored encrypted topic. A file can come from
 // anywhere, so an absurd count must not lock the tab up deriving a key.
 const MAX_RESTORE_ITERATIONS = 10_000_000;
@@ -1264,13 +1335,17 @@ async function buildTopicBackup() {
   const topics = [];
   for (const name of state.topics) {
     const meta = state.topicMeta[name];
+    const displayName = topicDisplayName(name);
     if (meta && meta.e2ee) {
       const entry = { name, e2ee: true, salt: meta.salt, iter: meta.iter };
       const passphrase = await getTopicPassphrase(name);
       if (passphrase) entry.passphrase = passphrase;
+      if (displayName) entry.displayName = displayName;
       topics.push(entry);
     } else {
-      topics.push({ name });
+      const entry = { name };
+      if (displayName) entry.displayName = displayName;
+      topics.push(entry);
     }
   }
   return {
@@ -1312,7 +1387,7 @@ function parseTopicBackup(data) {
   if (!data || typeof data !== 'object' || data.kind !== TOPIC_BACKUP_KIND || !Array.isArray(data.topics)) {
     throw new Error("That file isn't a Pigeon topics backup.");
   }
-  if (data.version !== TOPIC_BACKUP_VERSION) {
+  if (!TOPIC_BACKUP_READ_VERSIONS.has(data.version)) {
     throw new Error('That backup was made by a newer version of Pigeon.');
   }
   const out = [];
@@ -1326,9 +1401,14 @@ function parseTopicBackup(data) {
         || !Number.isInteger(iter) || iter < 1 || iter > MAX_RESTORE_ITERATIONS) continue;
       const entry = { name: t.name, e2ee: true, salt: t.salt, iter };
       if (typeof t.passphrase === 'string' && t.passphrase) entry.passphrase = t.passphrase;
+      const displayName = displayNameFromBackup(t);
+      if (displayName) entry.displayName = displayName;
       out.push(entry);
     } else {
-      out.push({ name: t.name });
+      const entry = { name: t.name };
+      const displayName = displayNameFromBackup(t);
+      if (displayName) entry.displayName = displayName;
+      out.push(entry);
     }
   }
   return out;
@@ -1351,8 +1431,8 @@ async function restoreTopicsFromFile(file) {
     if (state.topics.includes(entry.name)) continue;
     try {
       await subscribeToTopic(entry.name, entry.e2ee
-        ? { e2ee: true, salt: entry.salt, iter: entry.iter, passphrase: entry.passphrase, select: false }
-        : { e2ee: false, select: false });
+        ? { e2ee: true, salt: entry.salt, iter: entry.iter, passphrase: entry.passphrase, select: false, displayName: entry.displayName }
+        : { e2ee: false, select: false, displayName: entry.displayName });
       restored += 1;
       if (!firstRestored) firstRestored = entry.name;
     } catch {
@@ -1383,6 +1463,116 @@ if (restoreTopicsInput) {
   });
 }
 
+function syncDisplayNamesToKeystore() {
+  const jobs = [];
+  for (const topic of state.topics) {
+    const name = topicDisplayName(topic);
+    if (!name) continue;
+    jobs.push(PigeonKeystore.putTopicDisplayName(topic, name).catch(err => {
+      console.warn('display name sync failed:', err);
+    }));
+  }
+  return Promise.all(jobs);
+}
+
+function setRenameError(message) {
+  if (!renameError || !renameInput) return;
+  renameError.textContent = message || '';
+  renameError.hidden = !message;
+  renameInput.setAttribute('aria-invalid', message ? 'true' : 'false');
+  renameInput.setAttribute('aria-describedby', message ? 'rename-dialog-body rename-error' : 'rename-dialog-body');
+}
+
+// One field. Placeholder is the current name, or the topic id when unnamed
+// (the id is already the tab label in that case). Save stores the trimmed
+// name; Cancel leaves it alone. Empty, over 50 graphemes, or a newline is
+// rejected — we never store a blank as a name.
+function promptForDisplayName(topic) {
+  const current = topicDisplayName(topic);
+  if (!renameDialog || !renameForm || !renameInput || typeof renameDialog.showModal !== 'function') {
+    const entered = window.prompt('Name on this device:', current || '');
+    if (entered === null) return Promise.resolve(null);
+    const named = validateDisplayName(entered);
+    return Promise.resolve(named.ok ? named.name : null);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      renameForm.removeEventListener('submit', onSubmit);
+      renameDialog.removeEventListener('close', onClose);
+      setRenameError('');
+      renameInput.value = '';
+      if (renameDialog.open) renameDialog.close();
+      if (topicMenuBtn && typeof topicMenuBtn.focus === 'function') topicMenuBtn.focus();
+      resolve(value);
+    };
+    const onSubmit = (event) => {
+      event.preventDefault();
+      const submitter = event.submitter;
+      if (!submitter || submitter.value !== 'save') {
+        finish(null);
+        return;
+      }
+      const named = validateDisplayName(renameInput.value);
+      if (!named.ok) {
+        setRenameError(named.reason);
+        renameInput.focus();
+        return;
+      }
+      finish(named.name);
+    };
+    const onClose = () => finish(null);
+    setRenameError('');
+    renameInput.value = current || '';
+    renameInput.placeholder = current || topic;
+    renameForm.addEventListener('submit', onSubmit);
+    renameDialog.addEventListener('close', onClose);
+    renameDialog.showModal();
+    renameInput.focus();
+    renameInput.select();
+  });
+}
+
+async function renameActiveTopic() {
+  const topic = state.activeTopic;
+  if (!topic) return;
+  const name = await promptForDisplayName(topic);
+  if (!name) return;
+  const previous = state.topicMeta[topic] ? { ...state.topicMeta[topic] } : null;
+  const hadMeta = !!state.topicMeta[topic];
+  try {
+    if (!state.topicMeta[topic]) state.topicMeta[topic] = {};
+    state.topicMeta[topic].displayName = name;
+    saveTopicMeta();
+    await PigeonKeystore.putTopicDisplayName(topic, name);
+    renderTopicTabs();
+    announce(`Named ${name}.`);
+    showToast(`Named “${name}”.`, { tone: 'success' });
+  } catch (err) {
+    if (hadMeta) state.topicMeta[topic] = previous;
+    else delete state.topicMeta[topic];
+    saveTopicMeta();
+    renderTopicTabs();
+    console.error('rename failed:', err);
+    toastError("Couldn't save that name on this device.");
+  }
+}
+
+async function copyActiveTopicId() {
+  const topic = state.activeTopic;
+  if (!topic) return;
+  try {
+    await navigator.clipboard.writeText(topic);
+    showToast('Topic id copied.', { tone: 'success' });
+    announce('Topic id copied.');
+  } catch (err) {
+    console.error('Clipboard write failed:', err);
+    showCopyFallback(topic);
+  }
+}
+
 async function shareActiveTopic() {
   const topic = state.activeTopic;
   if (!topic || !isE2eeTopic(topic)) return;
@@ -1395,7 +1585,7 @@ async function shareActiveTopic() {
 
   // Warn *before* the link exists anywhere, not after it's on the clipboard.
   const ok = await confirmDialog({
-    title: `Share “${topic}”?`,
+    title: `Share “${topicLabel(topic)}”?`,
     body: 'The link contains this topic\'s passphrase. Anyone who opens it can read and publish every message in the topic — send it only over a channel you trust.',
     confirmLabel: 'Create share link',
   });
@@ -1409,7 +1599,7 @@ async function shareActiveTopic() {
   // Prefer the platform share sheet on touch devices (HIG: Share sheets).
   if (navigator.share) {
     try {
-      await navigator.share({ title: `Pigeon topic: ${topic}`, url });
+      await navigator.share({ title: `Pigeon topic: ${topicLabel(topic)}`, url });
       return;
     } catch (err) {
       if (err && err.name === 'AbortError') return;
@@ -1464,7 +1654,7 @@ async function connectAgentToActiveTopic() {
   // inside the confirm click (Safari allows clipboard writes only there).
   const locking = lockTopicOnServer(topic);
   const ok = await confirmDialog({
-    title: `Connect an agent to “${topic}”?`,
+    title: `Connect an agent to “${topicLabel(topic)}”?`,
     body: 'This copies an MCP server config that contains the board key. Anyone who has it can read and write every message in the topic, and the agent\'s app will see the decrypted messages. Paste it only into an agent you trust.',
     confirmLabel: 'Copy config',
   });
@@ -1783,13 +1973,13 @@ async function connectTopic(topic) {
 // previously a screen reader was told nothing at all (WCAG 4.1.3).
 function announceIncoming(topic, msg) {
   if (msg._locked) {
-    announce(`New encrypted message in ${topic}`);
+    announce(`New encrypted message in ${topicLabel(topic)}`);
     return;
   }
   const title = msg.title || '';
   const body = typeof msg.message === 'string' ? msg.message.slice(0, 120) : '';
   const priority = msg.priority >= 4 ? `${PRIORITY_NAMES[msg.priority]} priority. ` : '';
-  announce(`${priority}New message in ${topic}. ${title ? title + '. ' : ''}${body}`);
+  announce(`${priority}New message in ${topicLabel(topic)}. ${title ? title + '. ' : ''}${body}`);
 }
 
 function disconnectTopic(topic) {
@@ -1845,21 +2035,21 @@ function selectTopic(topic) {
 async function requestRemoveTopic(topic) {
   if (isE2eeTopic(topic)) {
     const ok = await confirmDialog({
-      title: `Unsubscribe from “${topic}”?`,
+      title: `Unsubscribe from “${topicLabel(topic)}”?`,
       body: 'This deletes the passphrase stored in this browser. Every encrypted message in this topic becomes permanently unreadable here, and there is no way to recover it.',
       confirmLabel: 'Unsubscribe and delete key',
       destructive: true,
     });
     if (!ok) return;
     removeTopic(topic);
-    showToast(`Unsubscribed from ${topic}.`);
+    showToast(`Unsubscribed from ${topicLabel(topic)}.`);
     return;
   }
 
   const meta = state.topicMeta[topic];
   const index = state.topics.indexOf(topic);
   removeTopic(topic);
-  showToast(`Unsubscribed from ${topic}.`, {
+  showToast(`Unsubscribed from ${topicLabel(topic)}.`, {
     actionLabel: 'Undo',
     onAction: () => {
       if (state.topics.includes(topic)) return;
@@ -1867,6 +2057,10 @@ async function requestRemoveTopic(topic) {
       if (meta) {
         state.topicMeta[topic] = meta;
         saveTopicMeta();
+        const named = validateDisplayName(meta.displayName || '');
+        if (named.ok) {
+          PigeonKeystore.putTopicDisplayName(topic, named.name).catch(err => console.error('display name restore:', err));
+        }
       }
       localStorage.setItem('pigeon_topics', JSON.stringify(state.topics));
       connectTopic(topic);
@@ -1900,6 +2094,7 @@ function removeTopic(topic) {
   }
   clearTopicCryptoState(topic);
   PigeonKeystore.deleteTopicKey(topic).catch(err => console.error('keystore delete:', err));
+  PigeonKeystore.deleteTopicDisplayName(topic).catch(err => console.error('display name delete:', err));
   PigeonKeystore.deleteTopicMessages(topic).catch(err => console.error('message cache delete:', err));
   setOfflineHistoryNotice(topic);
 
@@ -1953,8 +2148,9 @@ function buildTopicTab(topic) {
   select.tabIndex = active ? 0 : -1;
   select.dataset.action = 'select-topic';
   select.dataset.topic = topic;
+  const labelText = topicLabel(topic);
   select.setAttribute('aria-label',
-    `${topic}${encrypted ? ', end-to-end encrypted' : ''}${unread ? `, ${unread} unread` : ''}`);
+    `${labelText}${encrypted ? ', end-to-end encrypted' : ''}${unread ? `, ${unread} unread` : ''}`);
 
   if (encrypted) {
     const lock = document.createElement('span');
@@ -1966,7 +2162,7 @@ function buildTopicTab(topic) {
 
   const label = document.createElement('span');
   label.className = 'topic-tab-label';
-  label.textContent = topic;
+  label.textContent = labelText;
   select.appendChild(label);
 
   if (unread) {
@@ -1982,7 +2178,7 @@ function buildTopicTab(topic) {
   remove.className = 'remove';
   remove.dataset.action = 'remove-topic';
   remove.dataset.topic = topic;
-  remove.setAttribute('aria-label', `Unsubscribe from ${topic}`);
+  remove.setAttribute('aria-label', `Unsubscribe from ${labelText}`);
   remove.textContent = '×';
 
   wrap.append(select, remove);
@@ -2040,7 +2236,7 @@ topicTabs.addEventListener('keydown', (e) => {
     renderTopicTabs();
     const target = topicTabs.querySelectorAll('.topic-tab-select')[to];
     if (target) target.focus();
-    announce(`${moved} moved to position ${to + 1} of ${state.topics.length}`);
+    announce(`${topicLabel(moved)} moved to position ${to + 1} of ${state.topics.length}`);
     return;
   }
 
@@ -3111,7 +3307,7 @@ async function requestTopicUnlock(topic) {
     state.topicKeys[topic] = await PigeonCrypto.deriveKey(passphrase, meta.salt, meta.iter);
     await PigeonKeystore.putTopicKey(topic, { passphrase, salt: meta.salt, iter: meta.iter, e2ee: true });
     renderMessages();
-    announce(`Unlocked ${topic}.`);
+    announce(`Unlocked ${topicLabel(topic)}.`);
   } catch (err) {
     clearTopicCryptoState(topic);
     console.error('unlockTopic failed:', err);
@@ -3618,7 +3814,7 @@ clearMessagesBtn.addEventListener('click', async () => {
   if (count === 0) return;
 
   const ok = await confirmDialog({
-    title: `Delete all messages in “${topic}”?`,
+    title: `Delete all messages in “${topicLabel(topic)}”?`,
     body: `This permanently deletes ${count} message${count === 1 ? '' : 's'} on the server, for every subscriber to this topic. It can't be undone.`,
     confirmLabel: `Delete ${count} message${count === 1 ? '' : 's'}`,
     destructive: true,
@@ -3631,7 +3827,7 @@ clearMessagesBtn.addEventListener('click', async () => {
     state.messages[topic] = [];
     cacheTopicMessages(topic);
     renderMessages();
-    showToast(`Deleted ${count} message${count === 1 ? '' : 's'} from ${topic}.`);
+    showToast(`Deleted ${count} message${count === 1 ? '' : 's'} from ${topicLabel(topic)}.`);
   } catch (err) {
     console.error('Clear messages failed:', err);
     toastError("Couldn't delete the messages.");
@@ -3848,7 +4044,7 @@ async function registerPushForTopic(topic, subscription) {
   } catch (err) {
     console.error(`Push registration failed for topic ${topic}:`, err);
     const reason = err && err.detail ? ` (${err.detail})` : '';
-    toastError(`Push notifications couldn't be enabled for ${topic}${reason}.`, {
+    toastError(`Push notifications couldn't be enabled for ${topicLabel(topic)}${reason}.`, {
       actionLabel: 'Retry',
       onAction: () => registerPushForTopic(topic, subscription),
     });
