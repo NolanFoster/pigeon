@@ -718,6 +718,10 @@ body.compose-open .container {
   font: inherit;
 }
 
+.rename-error {
+  margin: -0.75rem 0 1.25rem;
+}
+
 .copy-dialog-text {
   min-height: 6rem;
   resize: vertical;

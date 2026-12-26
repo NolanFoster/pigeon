@@ -115,6 +115,8 @@
               </svg>
             </button>
             <div id="topic-menu" class="topic-menu" hidden>
+              <button id="rename-topic-btn" class="topic-menu-item" type="button" data-action="rename-topic">Rename</button>
+              <button id="copy-topic-id-btn" class="topic-menu-item" type="button" data-action="copy-topic-id">Copy topic id</button>
               <button id="share-topic-btn" class="topic-menu-item" data-action="share-topic" hidden>Share encrypted link</button>
               <button id="connect-agent-btn" class="topic-menu-item" data-action="connect-agent" hidden>Connect agent</button>
               <button id="clear-completed-btn" class="topic-menu-item is-destructive" hidden>Clear completed</button>
@@ -255,6 +257,20 @@
     <div class="app-dialog-actions">
       <button type="button" id="copy-dialog-close" class="btn btn-primary">Close</button>
     </div>
+  </dialog>
+
+  <dialog id="rename-dialog" class="app-dialog" aria-labelledby="rename-dialog-title">
+    <form id="rename-form" method="dialog">
+      <h2 id="rename-dialog-title" class="app-dialog-title">Rename</h2>
+      <p id="rename-dialog-body" class="app-dialog-body">This name stays on this device. The tab and notifications use it instead of the topic address. The server never sees it.</p>
+      <label for="rename-input" class="visually-hidden">Display name</label>
+      <input id="rename-input" class="dialog-input" type="text" autocomplete="off" maxlength="200" aria-describedby="rename-dialog-body">
+      <p id="rename-error" class="field-error rename-error" role="alert" hidden></p>
+      <div class="app-dialog-actions">
+        <button type="submit" value="cancel" class="btn btn-tertiary" formnovalidate>Cancel</button>
+        <button type="submit" value="save" class="btn btn-primary">Save</button>
+      </div>
+    </form>
   </dialog>
 
   <dialog id="unlock-dialog" class="app-dialog" aria-labelledby="unlock-dialog-title">

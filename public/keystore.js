@@ -6,6 +6,11 @@
 // read IndexedDB.
 //
 // Records: { topic (key), passphrase, salt, iter, e2ee: true }
+//
+// A device-local display name (#102) is a second row in the same store, keyed
+// `~` + topic. `~` is not a legal topic character, so it cannot collide with a
+// passphrase row. No DB version bump: an older service worker still opens
+// version 4, and requesting a higher version would make that open fail.
 
 (function (root) {
   const DB_NAME = 'pigeon';
@@ -76,6 +81,44 @@
     const db = await open();
     const tx = db.transaction(STORE_KEYS, 'readwrite');
     tx.objectStore(STORE_KEYS).delete(topic);
+    await txPromise(tx);
+    db.close();
+  }
+
+  // `~` is outside the topic charset (ASCII alnum, '-' and '_'), so a display
+  // name row can never be read back as a passphrase.
+  const DISPLAY_NAME_PREFIX = '~';
+
+  function displayNameKey(topic) {
+    return DISPLAY_NAME_PREFIX + topic;
+  }
+
+  async function putTopicDisplayName(topic, displayName) {
+    const db = await open();
+    const tx = db.transaction(STORE_KEYS, 'readwrite');
+    tx.objectStore(STORE_KEYS).put({ topic: displayNameKey(topic), displayName });
+    await txPromise(tx);
+    db.close();
+  }
+
+  async function getTopicDisplayName(topic) {
+    const db = await open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_KEYS, 'readonly');
+      const req = tx.objectStore(STORE_KEYS).get(displayNameKey(topic));
+      req.onsuccess = () => {
+        db.close();
+        const row = req.result;
+        resolve(row && typeof row.displayName === 'string' ? row.displayName : null);
+      };
+      req.onerror = () => { db.close(); reject(req.error); };
+    });
+  }
+
+  async function deleteTopicDisplayName(topic) {
+    const db = await open();
+    const tx = db.transaction(STORE_KEYS, 'readwrite');
+    tx.objectStore(STORE_KEYS).delete(displayNameKey(topic));
     await txPromise(tx);
     db.close();
   }
@@ -155,6 +198,7 @@
 
   root.PigeonKeystore = {
     putTopicKey, getTopicKey, deleteTopicKey,
+    putTopicDisplayName, getTopicDisplayName, deleteTopicDisplayName,
     putTopicMessages, getTopicMessages, deleteTopicMessages,
     getLastAudibleAt, setLastAudibleAt,
     putEngagementPending, getEngagementPending, deleteEngagementPending,

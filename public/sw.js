@@ -135,10 +135,35 @@ function normalizePriority(p) {
   return (Number.isFinite(n) && n >= 1 && n <= 5) ? n : 3;
 }
 
+// Device-local name (#102). The topic id is a publish credential; it must
+// never be a notification title or body. 50 graphemes is the lock-screen
+// title budget already used for publisher titles.
+const DISPLAY_NAME_MAX = 50;
+
+function acceptedDisplayName(raw) {
+  if (typeof raw !== 'string') return null;
+  if (/[\r\n]/.test(raw)) return null;
+  const name = raw.trim();
+  if (!name) return null;
+  return truncateChars(name, DISPLAY_NAME_MAX);
+}
+
+async function lookupDisplayName(topic) {
+  if (!topic || !PigeonKeystore || typeof PigeonKeystore.getTopicDisplayName !== 'function') return null;
+  try {
+    return acceptedDisplayName(await PigeonKeystore.getTopicDisplayName(topic));
+  } catch (err) {
+    console.warn('SW display name lookup failed:', err);
+    return null;
+  }
+}
+
 async function buildNotification(data) {
+  const displayName = data && data.topic ? await lookupDisplayName(data.topic) : null;
   // If the server flagged this as encrypted with a ciphertext envelope, try to
   // decrypt with the stored topic key. On any failure, fall back to a generic
-  // notification so the user still gets a heads-up.
+  // notification so the user still gets a heads-up. The placeholder never
+  // includes the topic id (#102).
   if (data && data.encrypted && typeof data.ct === 'string' && data.topic) {
     const envelope = PigeonCrypto.parseEnvelope(data.ct);
     const rec = await PigeonKeystore.getTopicKey(data.topic).catch(() => null);
@@ -161,6 +186,7 @@ async function buildNotification(data) {
           // from inside `ct`; language lives in the sealed fields for E2EE.
           created_at: data.created_at,
           language: fields.language,
+          displayName,
         });
       } catch (err) {
         console.warn('SW decrypt failed:', err);
@@ -169,7 +195,7 @@ async function buildNotification(data) {
     return genericEncrypted(data);
   }
 
-  return buildPlaintext(data);
+  return buildPlaintext(Object.assign({}, data, { displayName }));
 }
 
 // Split a string into grapheme clusters (falls back to code points). Lock
@@ -206,45 +232,12 @@ function truncateUtf8Bytes(text, max) {
 
 // First-line copy (delivery budget §5). The Lock Screen may rewrite the
 // notification, so the fact must be in the first line. Never fall back to the
-// topic name or "Pigeon" as a title (#23, #44).
+// topic id or "Pigeon" as a title or body (#23, #44, #102). A device-local
+// display name may title an untitled message; a publisher title still wins.
 function buildPlaintext(data) {
   const message = data.markdown ? stripMarkdown(data.message || '') : (data.message || '');
   const priority = normalizePriority(data.priority);
-
-  if (data.title) {
-    return {
-      title: truncateChars(data.title, 50),
-      body: truncateChars(message, 120),
-      image: data.image || undefined,
-      click: data.click || undefined,
-      topic: data.topic,
-      id: data.id,
-      priority,
-      created_at: data.created_at,
-      language: data.language,
-    };
-  }
-
-  const trimmed = message.trim();
-  if (!trimmed) {
-    return {
-      title: 'New message',
-      body: data.topic || '',
-      topic: data.topic,
-      id: data.id,
-      priority,
-      created_at: data.created_at,
-      language: data.language,
-    };
-  }
-
-  const nl = trimmed.search(/\r?\n/);
-  const first = nl === -1 ? trimmed : trimmed.slice(0, nl);
-  const rest = nl === -1 ? '' : trimmed.slice(nl).replace(/^\r?\n/, '').trimStart();
-
-  return {
-    title: truncateChars(first, 50),
-    body: truncateChars(rest, 120),
+  const base = {
     image: data.image || undefined,
     click: data.click || undefined,
     topic: data.topic,
@@ -253,11 +246,39 @@ function buildPlaintext(data) {
     created_at: data.created_at,
     language: data.language,
   };
+
+  if (data.title) {
+    return Object.assign({}, base, {
+      title: truncateChars(data.title, 50),
+      body: truncateChars(message, 120),
+    });
+  }
+
+  const trimmed = message.trim();
+  const displayName = acceptedDisplayName(data.displayName);
+  if (displayName) {
+    const named = Object.assign({}, base, { title: displayName });
+    if (trimmed) named.body = truncateChars(trimmed, 120);
+    return named;
+  }
+
+  if (!trimmed) {
+    return Object.assign({}, base, { title: 'New message' });
+  }
+
+  const nl = trimmed.search(/\r?\n/);
+  const first = nl === -1 ? trimmed : trimmed.slice(0, nl);
+  const rest = nl === -1 ? '' : trimmed.slice(nl).replace(/^\r?\n/, '').trimStart();
+
+  return Object.assign({}, base, {
+    title: truncateChars(first, 50),
+    body: truncateChars(rest, 120),
+  });
 }
 
 function genericEncrypted(data) {
   return {
-    title: data.topic ? `🔒 ${data.topic}` : 'New encrypted message',
+    title: 'New encrypted message',
     body: GENERIC_ENCRYPTED_BODY,
     topic: data.topic,
     id: data.id,
@@ -299,6 +320,7 @@ async function tryFetchAndDecrypt(data) {
       priority: data.priority,
       created_at: data.created_at,
       language: fields.language,
+      displayName: await lookupDisplayName(data.topic),
     });
   } catch (err) {
     console.warn('SW thin-push upgrade failed:', err);
@@ -441,16 +463,18 @@ async function showNotificationFor(n) {
   const tag = tagFor(n, priority);
 
   const options = {
-    body: n.body,
     tag,
     icon: '/icon-192.png',
     badge: '/badge.png',
     image: n.image,
     silent: decision.silent,
     // notificationclick cannot read the body back from the Notifications API,
-    // so carry the shade copy on the data object for the Copy action.
+    // so carry the shade copy on the data object for the Copy action. `topic`
+    // is for click routing only — it is not a rendered field (#102).
     data: { click: n.click, topic: n.topic, body: n.body, title: n.title, id: n.id },
   };
+  // Omit an empty body. An empty publish used to put the topic id here.
+  if (n.body) options.body = n.body;
 
   // A fire-alert (priority 5) must stay on screen — Chrome minimises a desktop
   // toast in seconds without requireInteraction.
