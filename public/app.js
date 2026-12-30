@@ -48,6 +48,25 @@ const state = {
   addTopicOpen: false,
 };
 
+// #105 cross-device dismiss without a clear push. The page tells this device's
+// service worker to close an already-shown shade notification (a delete #43, or
+// the user marking a topic read) — no Web Push, no budget spend. Only this
+// device's toasts close; an asleep device keeps its toast until the OS drops it
+// or the next real push re-checks the handled id.
+function closeShade(id) {
+  try {
+    if (navigator.serviceWorker && navigator.serviceWorker.controller) {
+      navigator.serviceWorker.controller.postMessage({ close: id });
+    }
+  } catch (err) {
+    // No controller yet (first load, before the SW claims) — nothing to close.
+  }
+}
+
+function closeShadeTopic(topic) {
+  for (const m of state.messages[topic] || []) closeShade(m.id);
+}
+
 // fetch() resolves for 4xx/5xx, so a bare `await fetch(...)` inside a try block
 // silently treats a server error as success. Every mutating call goes through
 // this instead, so the callers' catch blocks actually run.
@@ -1690,6 +1709,7 @@ async function connectTopic(topic) {
         if (msg.replaced_by) applyReplacement(topic, msg.id, msg.replaced_by);
         state.messages[topic] = state.messages[topic].filter(m => m.id !== msg.id);
         forgetMessageOrder(msg.id);
+        closeShade(msg.id);
         cacheTopicMessages(topic);
         if (state.replyingTo && state.replyingTo.id === msg.id && !msg.replaced_by) {
           cancelReply({ restoreFocus: false });
@@ -1816,6 +1836,7 @@ function selectTopic(topic) {
   }
   state.activeTopic = topic;
   state.unreadCounts[topic] = 0;
+  closeShadeTopic(topic);
   if (changed) closeTopicMenu();
   topicsSection.hidden = false;
   messagesSection.hidden = false;

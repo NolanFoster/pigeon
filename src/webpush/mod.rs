@@ -67,14 +67,36 @@ pub async fn prepare_subscriptions(
     Ok(valid)
 }
 
-/// Fan out one message to the prepared subscriptions. Each attempted endpoint
-/// produces exactly one receipt row reflecting its final outcome; the publish
-/// response does not wait on this.
+/// Fan out one message to the prepared subscriptions (a normal publish). Each
+/// attempted endpoint produces exactly one receipt row reflecting its final
+/// outcome; the publish response does not wait on this.
 pub async fn send_push_to_topic(
     env: &Env,
     msg: &Message,
     subscriptions: &[PushSubscriptionRecord],
     day: &str,
+) -> Result<()> {
+    send_push_to_topic_inner(env, msg, subscriptions, day, false).await
+}
+
+/// Fan out a snooze wake-up (#105). Same payload builder and urgency mapping as
+/// a normal publish, but tagged `snooze: true` so the service worker can tell a
+/// redelivery from a first delivery (and renotify).
+pub async fn send_push_to_topic_redelivery(
+    env: &Env,
+    msg: &Message,
+    subscriptions: &[PushSubscriptionRecord],
+    day: &str,
+) -> Result<()> {
+    send_push_to_topic_inner(env, msg, subscriptions, day, true).await
+}
+
+async fn send_push_to_topic_inner(
+    env: &Env,
+    msg: &Message,
+    subscriptions: &[PushSubscriptionRecord],
+    day: &str,
+    redelivery: bool,
 ) -> Result<()> {
     let db = env.d1("DB")?;
     if subscriptions.is_empty() {
@@ -90,7 +112,7 @@ pub async fn send_push_to_topic(
 
     // Thin push: the D1 row and WebSocket carry the full message; the push
     // service gets a size-bounded envelope instead of `serde_json::to_vec(msg)`.
-    let payload = push_payload(msg, public_origin.as_deref());
+    let payload = push_payload_with_redelivery(msg, public_origin.as_deref(), redelivery);
 
     let total = subscriptions.len();
     let start_ms = Date::now().as_millis() as i64;
@@ -411,14 +433,23 @@ async fn handle_push_error(
 /// service worker. `public_origin`, when configured, becomes
 /// `notification.navigate`; otherwise the service worker's `navigateFor` fills
 /// it in. Encrypted messages are not wrapped — the server only sees ciphertext.
+#[allow(dead_code)] // exercised by the unit tests below, not by the non-test worker
 pub fn push_payload(msg: &Message, public_origin: Option<&str>) -> Vec<u8> {
+    push_payload_with_redelivery(msg, public_origin, false)
+}
+
+fn push_payload_with_redelivery(
+    msg: &Message,
+    public_origin: Option<&str>,
+    redelivery: bool,
+) -> Vec<u8> {
     if msg.encrypted {
         // Encrypted pushes are NOT wrapped (#58): the server only sees
         // ciphertext, and putting plaintext in `notification.*` would break the
         // E2EE promise in the README. Do not "finish" the wrap for E2EE.
-        build_e2ee_payload(msg)
+        build_e2ee_payload(msg, redelivery)
     } else {
-        build_plaintext_payload(msg, public_origin)
+        build_plaintext_payload(msg, public_origin, redelivery)
     }
 }
 
@@ -502,7 +533,11 @@ fn navigate_url(public_origin: &str, topic: &str) -> Option<String> {
     Some(format!("{}/?topic={}", origin, topic))
 }
 
-fn build_plaintext_payload(msg: &Message, public_origin: Option<&str>) -> Vec<u8> {
+fn build_plaintext_payload(
+    msg: &Message,
+    public_origin: Option<&str>,
+    redelivery: bool,
+) -> Vec<u8> {
     // Rule 1: never ship the hero image — the UA fetches it from https: and it
     // is the first thing to blow the 4 KB budget. D1/WS still carry X-Image.
     // Rule 2: body truncated to 240 bytes (full body stays in D1/WS/poll).
@@ -539,6 +574,12 @@ fn build_plaintext_payload(msg: &Message, public_origin: Option<&str>) -> Vec<u8
         }
         if let Some(lang) = &msg.language {
             map.insert("language".into(), serde_json::json!(lang));
+        }
+        // A snooze wake-up (#105) is tagged so the service worker can tell a
+        // redelivery from a first delivery: unique tag + renotify, never
+        // collapsed into a newer message on the same topic.
+        if redelivery {
+            map.insert("snooze".into(), serde_json::json!(true));
         }
     }
 
@@ -622,13 +663,13 @@ fn generic_plaintext_payload(msg: &Message) -> Vec<u8> {
     .unwrap_or_default()
 }
 
-fn build_e2ee_payload(msg: &Message) -> Vec<u8> {
+fn build_e2ee_payload(msg: &Message, redelivery: bool) -> Vec<u8> {
     // The server cannot truncate `ct` (that breaks decrypt) and cannot put
     // plaintext in `notification.*`. Include `ct` only if the full envelope
     // still fits; otherwise omit it and let the service worker upgrade by
     // fetching GET /:topic/messages/:id. `language` is NOT carried here — for
     // E2EE it lives inside the ciphertext and the server never sees it.
-    let with_ct = serde_json::json!({
+    let mut with_ct = serde_json::json!({
         "id": msg.id,
         "topic": msg.topic,
         "priority": msg.priority,
@@ -636,18 +677,29 @@ fn build_e2ee_payload(msg: &Message) -> Vec<u8> {
         "ct": msg.message,
         "created_at": msg.created_at,
     });
+    if redelivery {
+        with_ct
+            .as_object_mut()
+            .expect("with_ct is an object")
+            .insert("snooze".into(), serde_json::json!(true));
+    }
     let bytes = serde_json::to_vec(&with_ct).unwrap_or_default();
     if bytes.len() <= PUSH_PAYLOAD_MAX_BYTES {
         return bytes;
     }
-    serde_json::to_vec(&serde_json::json!({
+    let mut thin = serde_json::json!({
         "id": msg.id,
         "topic": msg.topic,
         "priority": msg.priority,
         "encrypted": true,
         "created_at": msg.created_at,
-    }))
-    .unwrap_or_default()
+    });
+    if redelivery {
+        thin.as_object_mut()
+            .expect("thin is an object")
+            .insert("snooze".into(), serde_json::json!(true));
+    }
+    serde_json::to_vec(&thin).unwrap_or_default()
 }
 
 /// Tiny fallback payload for a push-service 413/400 size rejection.

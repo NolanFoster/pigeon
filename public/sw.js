@@ -157,6 +157,7 @@ async function buildNotification(data) {
           topic: data.topic,
           id: data.id,
           priority: data.priority,
+          snooze: data.snooze,
           // Event time is the server's outer stamp (not secret), never a value
           // from inside `ct`; language lives in the sealed fields for E2EE.
           created_at: data.created_at,
@@ -220,6 +221,7 @@ function buildPlaintext(data) {
       topic: data.topic,
       id: data.id,
       priority,
+      snooze: data.snooze === true ? true : undefined,
       created_at: data.created_at,
       language: data.language,
     };
@@ -233,6 +235,7 @@ function buildPlaintext(data) {
       topic: data.topic,
       id: data.id,
       priority,
+      snooze: data.snooze === true ? true : undefined,
       created_at: data.created_at,
       language: data.language,
     };
@@ -250,6 +253,7 @@ function buildPlaintext(data) {
     topic: data.topic,
     id: data.id,
     priority,
+    snooze: data.snooze === true ? true : undefined,
     created_at: data.created_at,
     language: data.language,
   };
@@ -263,6 +267,7 @@ function genericEncrypted(data) {
     id: data.id,
     priority: normalizePriority(data.priority),
     placeholder: true,
+    snooze: data.snooze === true ? true : undefined,
     created_at: data.created_at,
   };
 }
@@ -297,6 +302,7 @@ async function tryFetchAndDecrypt(data) {
       topic: data.topic,
       id: data.id,
       priority: data.priority,
+      snooze: data.snooze,
       created_at: data.created_at,
       language: fields.language,
     });
@@ -438,7 +444,11 @@ function eventTimestampMs(n) {
 async function showNotificationFor(n) {
   const priority = normalizePriority(n.priority);
   const decision = await audibleDecision(priority);
-  const tag = tagFor(n, priority);
+  let tag = tagFor(n, priority);
+  // A snooze redelivery (#105) keeps a unique tag so it never collapses a
+  // newer message on the same topic, and so the SW can tell a redelivery from
+  // a first delivery.
+  if (n.snooze === true && n.id) tag = `pigeon-snooze:${n.id}`;
 
   const options = {
     body: n.body,
@@ -449,7 +459,7 @@ async function showNotificationFor(n) {
     silent: decision.silent,
     // notificationclick cannot read the body back from the Notifications API,
     // so carry the shade copy on the data object for the Copy action.
-    data: { click: n.click, topic: n.topic, body: n.body, title: n.title, id: n.id },
+    data: { click: n.click, topic: n.topic, body: n.body, title: n.title, id: n.id, snooze: n.snooze === true },
   };
 
   // A fire-alert (priority 5) must stay on screen — Chrome minimises a desktop
@@ -458,8 +468,9 @@ async function showNotificationFor(n) {
 
   // A priority ≥ 4 replacement re-alerts, but only for the collapsing per-topic
   // tag: renotify without a tag throws on some engines, and priority 5's unique
-  // tag makes renotify a no-op anyway.
-  if (priority >= 4 && isCollapsingPerTopicTag(tag)) options.renotify = true;
+  // tag makes renotify a no-op anyway. A snooze redelivery is the one case
+  // renotify is always allowed — the user asked to be told again.
+  if ((priority >= 4 && isCollapsingPerTopicTag(tag)) || n.snooze === true) options.renotify = true;
 
   // Event time on the shade (#56): a late toast shows when the event happened,
   // not when the radio woke up. Language names the voice for screen readers and
@@ -468,8 +479,17 @@ async function showNotificationFor(n) {
   if (timestamp !== undefined) options.timestamp = timestamp;
   if (validLanguageTag(n.language)) options.lang = n.language;
 
+  // Shade actions (#105): snooze first — it is the control people actually
+  // want — then Copy only if the platform still has a spare slot.
+  const actions = [];
+  for (const a of buildSnoozeActions(n)) actions.push(a);
+  const maxActions =
+    (typeof Notification !== 'undefined' && typeof Notification.maxActions === 'number')
+      ? Notification.maxActions
+      : 0;
   const copyAction = buildCopyAction(n);
-  if (copyAction) options.actions = [copyAction];
+  if (copyAction && actions.length < maxActions) actions.push(copyAction);
+  if (actions.length > 0) options.actions = actions;
 
   // The toast itself carries the deep link; notificationclick remains the
   // fallback for engines that ignore `navigate`.
@@ -511,7 +531,11 @@ self.addEventListener('push', (event) => {
 
   event.waitUntil((async () => {
     await flushPendingEngagement();
+    await flushPendingSnooze();
     const d = unwrapPush(data);
+    // #105 handled-id suppression: a push for a message this device already
+    // opened, dismissed, or snoozed is closed instead of shown.
+    if (await suppressIfHandled(d)) return;
     // Thin E2EE push (encrypted but no ct): show the generic toast immediately,
     // then try to fetch + decrypt the full envelope and replace it.
     if (d && d.encrypted && typeof d.ct !== 'string' && d.topic && d.id) {
@@ -546,6 +570,200 @@ async function copyShadeBody(data) {
   const topic = data.topic ? encodeURIComponent(data.topic) : '';
   const url = `/?topic=${topic}&copy=1#c=${encodeURIComponent(capped)}`;
   await clients.openWindow(url);
+}
+
+// ---------------------------------------------------------------------------
+// #105 shade snooze and cross-device dismiss
+// ---------------------------------------------------------------------------
+
+// Next local 08:00 as unix seconds, or null when the window is empty. A second
+// "Snooze until morning" action is offered only when the device has a local
+// timezone and the next morning is between 1 and 18 hours out.
+function morningSnoozeUntil() {
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    if (!tz) return null;
+    const now = new Date();
+    const morning = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 8, 0, 0, 0);
+    if (morning.getTime() <= now.getTime()) morning.setDate(morning.getDate() + 1);
+    const diffMs = morning.getTime() - now.getTime();
+    const minMs = 60 * 60 * 1000;      // at least one hour out
+    const maxMs = 18 * 60 * 60 * 1000; // at most eighteen hours out
+    if (diffMs < minMs || diffMs > maxMs) return null;
+    return Math.floor(morning.getTime() / 1000);
+  } catch (err) {
+    return null;
+  }
+}
+
+// The wake-up time (unix seconds) a snooze action asks for. `snooze-1h` is
+// always one hour; `snooze-morning` is next local 08:00 (falling back to one
+// hour if the morning window is empty — which cannot happen, but be safe).
+function snoozeUntilFor(action) {
+  const nowSecs = Math.floor(Date.now() / 1000);
+  if (action === 'snooze-morning') {
+    const until = morningSnoozeUntil();
+    return typeof until === 'number' ? until : nowSecs + 3600;
+  }
+  return nowSecs + 3600;
+}
+
+// The shade actions for a normal message. Never offered for the encrypted
+// placeholder (there is no body to act on) or for a redelivery the user just
+// got (offering snooze on a snooze is how you re-enter Android's cooldown).
+function buildSnoozeActions(n) {
+  if (!n || n.placeholder || n.snooze === true || !n.id || !n.topic) return [];
+  if (typeof Notification === 'undefined' || typeof Notification.maxActions !== 'number') return [];
+  if (Notification.maxActions < 1) return [];
+  const actions = [{ action: 'snooze-1h', title: 'Snooze 1 hour' }];
+  if (Notification.maxActions >= 2 && morningSnoozeUntil()) {
+    actions.push({ action: 'snooze-morning', title: 'Snooze until morning' });
+  }
+  return actions;
+}
+
+// POST /:topic/push/snooze with the browser's own subscription endpoint and
+// auth secret, so the server can prove possession (#77) — a topic-knower who
+// only guessed an endpoint URL cannot schedule a wake-up to this phone.
+async function postSnooze(topic, id, until) {
+  let sub = null;
+  try {
+    sub = await self.registration.pushManager.getSubscription();
+  } catch (err) {
+    console.warn('SW snooze: could not read subscription:', err);
+  }
+  if (!sub || !sub.endpoint) return false;
+
+  let auth = null;
+  try {
+    const raw = sub.getKey ? sub.getKey('auth') : null;
+    if (raw) {
+      const bytes = new Uint8Array(raw);
+      let bin = '';
+      for (let i = 0; i < bytes.length; i += 1) bin += String.fromCharCode(bytes[i]);
+      auth = btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }
+  } catch (err) {
+    console.warn('SW snooze: could not read auth secret:', err);
+  }
+  if (!auth) return false;
+
+  try {
+    const res = await fetch(`/${encodeURIComponent(topic)}/push/snooze`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id, until, endpoint: sub.endpoint, auth }),
+    });
+    return res.ok;
+  } catch (err) {
+    console.warn('SW snooze POST failed:', err);
+    return false;
+  }
+}
+
+// Close every shade notification whose data.id matches, then ask open pages to
+// drop the unread dot. This is how a device that already handled a message does
+// not re-toast it — no second Web Push, no budget spend.
+async function closeMatchingNotifications(id) {
+  if (!id) return;
+  try {
+    const notifs = await self.registration.getNotifications();
+    for (const n of notifs || []) {
+      const d = n && n.data;
+      if (d && d.id === id) n.close();
+    }
+  } catch (err) {
+    console.warn('SW: close matching notifications failed:', err);
+  }
+  try {
+    const clientsArr = await clients.matchAll({ type: 'window' });
+    for (const c of clientsArr) c.postMessage({ close: id });
+  } catch (err) {
+    console.warn('SW: could not tell the page to drop unread:', err);
+  }
+}
+
+// Chrome's userVisibleOnly rule punishes a push event that shows nothing with a
+// generic "updated in the background" toast. When we must swallow a handled id,
+// show one silent, immediately-closed ack notification to satisfy the rule —
+// one per push event, never one per closed id.
+async function showSilentAckAndClose() {
+  try {
+    await self.registration.showNotification('Pigeon', {
+      tag: 'pigeon-ack',
+      silent: true,
+      data: { ack: true },
+    });
+    const notifs = await self.registration.getNotifications();
+    for (const n of notifs || []) {
+      if (n.tag === 'pigeon-ack') n.close();
+    }
+  } catch (err) {
+    console.warn('SW: silent ack failed:', err);
+  }
+}
+
+// True when this push must be closed instead of shown: the device already
+// opened, dismissed, or snoozed this id. A snooze wake-up whose time has
+// arrived is the one exception — it is shown once and its handled row is
+// dropped so a later push for the same id is not double-suppressed.
+async function suppressIfHandled(d) {
+  if (!d || !d.id) return false;
+  let handled = null;
+  try {
+    handled = await PigeonKeystore.getHandled(d.id);
+  } catch (err) {
+    return false; // IDB unavailable: show rather than silently drop
+  }
+  if (!handled) return false;
+
+  const nowSecs = Math.floor(Date.now() / 1000);
+  if (d.snooze === true && typeof handled.until === 'number' && handled.until <= nowSecs) {
+    try { await PigeonKeystore.deleteHandled(d.id); } catch (err) { /* noop */ }
+    return false;
+  }
+
+  await closeMatchingNotifications(d.id);
+  await showSilentAckAndClose();
+  return true;
+}
+
+// The snooze shade action: close the toast, do NOT open a window, do not
+// unsubscribe, do not touch mute/quiet-hours. Record locally, schedule the
+// wake-up with the server, and drop the unread dot on open pages.
+async function handleSnooze(action, data) {
+  if (!data || !data.topic || !data.id) return;
+  const until = snoozeUntilFor(action);
+  try {
+    await PigeonKeystore.putHandled(data.topic, data.id, 'snoozed', until);
+  } catch (err) {
+    console.warn('SW snooze: could not record handled id:', err);
+  }
+  try {
+    const clientsArr = await clients.matchAll({ type: 'window' });
+    for (const c of clientsArr) c.postMessage({ close: data.id });
+  } catch (err) { /* noop */ }
+
+  const ok = await postSnooze(data.topic, data.id, until);
+  if (!ok) {
+    // Retry once on the next push, the way #66 queues engagement. The toast
+    // stays closed either way — a failed snooze must not re-show it.
+    try { await PigeonKeystore.putSnoozePending(data.topic, data.id, until); } catch (err) {
+      console.warn('SW snooze: could not queue retry:', err);
+    }
+  }
+}
+
+// Record that this device handled a message: `opened` (default click) or
+// `dismissed` (notificationclose). A later push for the same id is closed
+// instead of re-toasted.
+async function recordHandled(data, reason) {
+  if (!data || !data.topic || !data.id) return;
+  try {
+    await PigeonKeystore.putHandled(data.topic, data.id, reason);
+  } catch (err) {
+    console.warn('SW: could not record handled id:', err);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -606,6 +824,21 @@ async function flushPendingEngagement() {
   }
 }
 
+// Retry each failed snooze POST once, on the next push event. Cleared whether
+// it succeeds or fails — never retry forever, never from a timer.
+async function flushPendingSnooze() {
+  let pending = [];
+  try { pending = await PigeonKeystore.getSnoozePending(); } catch (err) {
+    console.warn('SW snooze: could not read retry queue:', err);
+    return;
+  }
+  for (const p of pending || []) {
+    if (!p || !p.topic || !p.id) continue;
+    await postSnooze(p.topic, p.id, p.until);
+    try { await PigeonKeystore.deleteSnoozePending(p.id); } catch (err) { /* noop */ }
+  }
+}
+
 self.addEventListener('notificationclick', (event) => {
   const data = event.notification.data || {};
 
@@ -615,6 +848,14 @@ self.addEventListener('notificationclick', (event) => {
   if (event.action === 'pigeon-copy') {
     event.notification.close();
     event.waitUntil(copyShadeBody(data));
+    return;
+  }
+
+  // Snooze closes the toast, does not open a window, and schedules one wake-up
+  // for this same device (#105). It never changes mute or quiet hours.
+  if (event.action && event.action.indexOf('snooze-') === 0) {
+    event.notification.close();
+    event.waitUntil(handleSnooze(event.action, data));
     return;
   }
 
@@ -647,6 +888,7 @@ self.addEventListener('notificationclick', (event) => {
     // Report opened even if openWindow failed: the person acted; the window
     // failing is a separate bug.
     await reportEngagement(data, 'opened');
+    await recordHandled(data, 'opened');
   })());
 });
 
@@ -654,5 +896,19 @@ self.addEventListener('notificationclick', (event) => {
 // the OS expires the toast), but when it does fire it is a genuine dismiss.
 self.addEventListener('notificationclose', (event) => {
   const data = event.notification.data || {};
-  event.waitUntil(reportEngagement(data, 'dismissed'));
+  event.waitUntil((async () => {
+    await reportEngagement(data, 'dismissed');
+    await recordHandled(data, 'dismissed');
+  })());
+});
+
+// The open page tells the service worker to close a message's shade entry
+// without a push (#105): a WebSocket delete (#43) or the user marking it read
+// posts { close: id }. No budget, no fan-out — only already-shown
+// notifications on this device close.
+self.addEventListener('message', (event) => {
+  const data = event.data || {};
+  if (data && data.close) {
+    event.waitUntil(closeMatchingNotifications(data.close));
+  }
 });
