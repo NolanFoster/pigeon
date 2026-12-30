@@ -368,8 +368,12 @@ pub async fn snooze_post(mut req: Request, ctx: RouteContext<Context>) -> Result
     if body.len() > SNOOZE_BODY_MAX_BYTES {
         return Response::error("body too large", 400);
     }
-    let snooze: SnoozeRequest = serde_json::from_str(&body)
-        .map_err(|_| worker::Error::RustError("invalid snooze body".into()))?;
+    // A malformed body is a client error, not a server fault: the Workers
+    // runtime turns a RustError into a 500, so surface parse failures as 400.
+    let snooze: SnoozeRequest = match serde_json::from_str(&body) {
+        Ok(snooze) => snooze,
+        Err(_) => return Response::error("invalid snooze body", 400),
+    };
 
     if snooze.id.is_empty() || snooze.id.len() > 128 {
         return Response::error("id invalid", 400);
