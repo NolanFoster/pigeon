@@ -25,8 +25,10 @@ function loadSW(overrides = {}) {
   const calls = {
     shown: [], openWindows: [], setAudible: [],
     fetches: [], queuedEngagement: [], deletedEngagement: [],
+    handled: [], snoozePosted: [], closed: [], queuedSnooze: [],
   };
   const listeners = {};
+  const notifs = overrides.notifications || [];
 
   const sandbox = {
     importScripts: () => {},
@@ -37,15 +39,19 @@ function loadSW(overrides = {}) {
     setTimeout,
     clearTimeout,
     Intl,
-    Date: { now: () => overrides.now ?? 1_000_000_000 },
+    btoa,
+    atob,
+    Date: overrides.Date ?? { now: () => overrides.now ?? 1_000_000_000 },
     addEventListener: (type, handler) => { listeners[type] = handler; },
     skipWaiting: () => {},
     registration: {
       showNotification: async (title, options) => {
         calls.shown.push({ title, options });
       },
+      getNotifications: async () => notifs,
       pushManager: {
-        getSubscription: async () => ({ endpoint: 'https://fcm.googleapis.com/fcm/send/abc' }),
+        getSubscription: async () =>
+          (overrides.subscription ?? { endpoint: 'https://fcm.googleapis.com/fcm/send/abc' }),
       },
     },
     clients: {
@@ -53,6 +59,7 @@ function loadSW(overrides = {}) {
         calls.openWindows.push(url);
       },
       claim: async () => {},
+      matchAll: async () => (overrides.clients || []),
     },
     location: { origin: 'https://pigeon.test' },
     caches: {
@@ -63,9 +70,9 @@ function loadSW(overrides = {}) {
     },
     fetch: async (url, init) => {
       calls.fetches.push({ url, init });
-      return { ok: true };
+      return overrides.fetchResult ?? { ok: true };
     },
-    Notification: { maxActions: 2 },
+    Notification: overrides.Notification ?? { maxActions: 2 },
     navigator: {},
     PigeonCrypto: {},
     PigeonKeystore: {
@@ -74,6 +81,12 @@ function loadSW(overrides = {}) {
       getEngagementPending: async () => [],
       putEngagementPending: async (topic, id, event) => { calls.queuedEngagement.push({ topic, id, event }); },
       deleteEngagementPending: async (id) => { calls.deletedEngagement.push(id); },
+      putHandled: async (topic, id, reason, until) => { calls.handled.push({ topic, id, reason, until }); },
+      getHandled: async (id) => (overrides.handledById && overrides.handledById[id]) || null,
+      deleteHandled: async (id) => { calls.deletedHandled = (calls.deletedHandled || []).concat(id); },
+      getSnoozePending: async () => (overrides.snoozePending || []),
+      putSnoozePending: async (topic, id, until) => { calls.queuedSnooze.push({ topic, id, until }); },
+      deleteSnoozePending: async (id) => { calls.deletedSnooze = (calls.deletedSnooze || []).concat(id); },
       ...(overrides.keystore || {}),
     },
     ...(overrides.globals || {}),
@@ -84,6 +97,19 @@ function loadSW(overrides = {}) {
   vm.runInContext(SW_SRC, sandbox, { filename: 'sw.js' });
 
   return { sandbox, calls, listeners };
+}
+
+// A real Date constructor whose "now" is pinned, so morning-snooze maths runs
+// deterministically while `new Date(y,m,d,...)` still works for local 08:00.
+function fixedDate(nowMs) {
+  const RealDate = Date;
+  return class FixedDate extends RealDate {
+    constructor(...args) {
+      if (args.length === 0) super(nowMs);
+      else super(...args);
+    }
+    static now() { return nowMs; }
+  };
 }
 
 function message(overrides = {}) {
@@ -173,20 +199,24 @@ test('audibleDecision: IDB unavailable fails closed (priority 4 silent, 5 audibl
   assert.equal((await sandbox.audibleDecision(5)).silent, false);
 });
 
-test('showNotificationFor: p3 is silent, collapsed tag, Copy action, no clock write', async () => {
+test('showNotificationFor: p3 is silent, collapsed tag, snooze then Copy, no clock write', async () => {
   const { sandbox, calls } = loadSW();
   await sandbox.showNotificationFor(message({ priority: 3 }));
   assert.equal(calls.shown.length, 1);
   const { options } = calls.shown[0];
   assert.equal(options.silent, true);
   assert.equal(options.tag, 'pigeon:alerts');
-  assert.equal(options.actions.length, 1);
-  assert.equal(options.actions[0].action, 'pigeon-copy');
-  assert.equal(options.actions[0].title, 'Copy');
+  // Snooze is the control people actually want, so it leads; Copy fills the
+  // spare slot (morning is omitted without a local-time Date).
+  assert.equal(options.actions.length, 2);
+  assert.equal(options.actions[0].action, 'snooze-1h');
+  assert.equal(options.actions[0].title, 'Snooze 1 hour');
+  assert.equal(options.actions[1].action, 'pigeon-copy');
+  assert.equal(options.actions[1].title, 'Copy');
   assert.equal(calls.setAudible.length, 0);
 });
 
-test('showNotificationFor: p5 is audible, unique tag, Copy action, writes the clock', async () => {
+test('showNotificationFor: p5 is audible, unique tag, snooze then Copy, writes the clock', async () => {
   const now = 1_000_000_000;
   const { sandbox, calls } = loadSW({ now });
   await sandbox.showNotificationFor(message({ priority: 5 }));
@@ -194,12 +224,13 @@ test('showNotificationFor: p5 is audible, unique tag, Copy action, writes the cl
   const { options } = calls.shown[0];
   assert.equal(options.silent, false);
   assert.equal(options.tag, 'pigeon:alerts:msg-1');
-  assert.equal(options.actions.length, 1);
-  assert.equal(options.actions[0].action, 'pigeon-copy');
+  assert.equal(options.actions.length, 2);
+  assert.equal(options.actions[0].action, 'snooze-1h');
+  assert.equal(options.actions[1].action, 'pigeon-copy');
   assert.deepEqual(calls.setAudible, [now]);
 });
 
-test('showNotificationFor: generic encrypted placeholder omits the Copy action', async () => {
+test('showNotificationFor: generic encrypted placeholder omits the snooze and Copy actions', async () => {
   const { sandbox, calls } = loadSW();
   await sandbox.showNotificationFor({
     title: '🔒 alerts',
@@ -212,10 +243,11 @@ test('showNotificationFor: generic encrypted placeholder omits the Copy action',
   assert.equal(calls.shown[0].options.actions, undefined);
 });
 
-test('showNotificationFor: empty body omits the Copy action', async () => {
+test('showNotificationFor: empty body keeps snooze and drops Copy', async () => {
   const { sandbox, calls } = loadSW();
   await sandbox.showNotificationFor(message({ body: '' }));
-  assert.equal(calls.shown[0].options.actions, undefined);
+  assert.equal(calls.shown[0].options.actions.length, 1);
+  assert.equal(calls.shown[0].options.actions[0].action, 'snooze-1h');
 });
 
 test('showNotificationFor: Notification.maxActions === 0 omits the Copy action', async () => {
@@ -568,4 +600,143 @@ test('reportEngagement with no topic or id does nothing', async () => {
   await sandbox.reportEngagement({}, 'opened');
   assert.equal(calls.fetches.length, 0);
   assert.equal(calls.queuedEngagement.length, 0);
+});
+
+// ---------------------------------------------------------------------------
+// #105 shade snooze and cross-device dismiss
+// ---------------------------------------------------------------------------
+
+test('showNotificationFor: morning snooze offered when a local 08:00 is in range', async () => {
+  // 2026-06-01T00:00:00 local — the next local 08:00 is 8 hours out.
+  const localMidnight = new Date(2026, 5, 1, 0, 0, 0, 0).getTime();
+  const { sandbox, calls } = loadSW({
+    Date: fixedDate(localMidnight),
+    Notification: { maxActions: 2 },
+  });
+  await sandbox.showNotificationFor(message());
+  const actions = calls.shown[0].options.actions;
+  assert.equal(actions[0].action, 'snooze-1h');
+  assert.equal(actions[0].title, 'Snooze 1 hour');
+  assert.equal(actions[1].action, 'snooze-morning');
+  assert.equal(actions[1].title, 'Snooze until morning');
+});
+
+test('showNotificationFor: morning snooze omitted when maxActions < 2', async () => {
+  const { sandbox, calls } = loadSW({ Notification: { maxActions: 1 } });
+  await sandbox.showNotificationFor(message());
+  const actions = calls.shown[0].options.actions;
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].action, 'snooze-1h');
+});
+
+test('showNotificationFor: a snooze redelivery gets the pigeon-snooze tag, renotify, no snooze action', async () => {
+  const { sandbox, calls } = loadSW();
+  await sandbox.showNotificationFor(message({ snooze: true, priority: 3 }));
+  const { options } = calls.shown[0];
+  assert.equal(options.tag, 'pigeon-snooze:msg-1');
+  assert.equal(options.renotify, true);
+  assert.ok(!options.actions.some((a) => a.action.indexOf('snooze-') === 0),
+    'a redelivery must not offer snooze again');
+});
+
+test('notificationclick snooze-1h closes, does not open a window, POSTs snooze, records handled', async () => {
+  const { calls, listeners } = loadSW({
+    subscription: {
+      endpoint: 'https://fcm.googleapis.com/fcm/send/abc',
+      getKey: (k) => (k === 'auth' ? new Uint8Array([1, 2, 3]).buffer : null),
+    },
+  });
+  let closed = 0;
+  const data = { topic: 'alerts', id: 'msg-1', body: 'disk2', title: 'Backup failed' };
+  let pending = Promise.resolve();
+  listeners.notificationclick({
+    action: 'snooze-1h',
+    notification: { data, close: () => { closed += 1; } },
+    waitUntil: (p) => { pending = p; },
+  });
+  await pending;
+
+  assert.equal(closed, 1, 'the toast is closed');
+  assert.deepEqual(calls.openWindows, [], 'snooze never opens the PWA');
+
+  const post = calls.fetches.find((f) => String(f.url).endsWith('/alerts/push/snooze'));
+  assert.ok(post, 'snooze POST is sent');
+  const body = JSON.parse(post.init.body);
+  assert.equal(body.id, 'msg-1');
+  assert.equal(body.endpoint, 'https://fcm.googleapis.com/fcm/send/abc');
+  assert.equal(body.auth, 'AQID'); // base64url(0x01 0x02 0x03)
+  assert.equal(body.until, 1_003_600); // Date.now()=1e9 -> +3600s
+
+  assert.equal(calls.handled.length, 1);
+  assert.equal(calls.handled[0].reason, 'snoozed');
+  assert.equal(calls.handled[0].until, 1_003_600);
+});
+
+test('notificationclick snooze queues one retry when the POST fails, and the toast stays closed', async () => {
+  const { calls, listeners } = loadSW({
+    subscription: {
+      endpoint: 'https://fcm.googleapis.com/fcm/send/abc',
+      getKey: (k) => (k === 'auth' ? new Uint8Array([1]).buffer : null),
+    },
+    fetchResult: { ok: false },
+  });
+  const data = { topic: 'alerts', id: 'msg-1' };
+  let pending = Promise.resolve();
+  listeners.notificationclick({
+    action: 'snooze-1h',
+    notification: { data, close: () => {} },
+    waitUntil: (p) => { pending = p; },
+  });
+  await pending;
+
+  assert.equal(calls.queuedSnooze.length, 1, 'one retry queued');
+  assert.equal(calls.queuedSnooze[0].id, 'msg-1');
+  assert.equal(calls.handled.length, 1, 'still recorded handled');
+  assert.equal(calls.shown.length, 0, 'a failed snooze must not re-show the toast');
+});
+
+test('push: a handled id is suppressed with one silent ack and no real toast', async () => {
+  const closed = [];
+  const notif = { tag: 'pigeon:alerts', data: { id: 'msg-1' }, close: () => closed.push('msg-1') };
+  const { calls, listeners } = loadSW({
+    handledById: { 'msg-1': { id: 'msg-1', topic: 'alerts', reason: 'opened' } },
+    notifications: [notif],
+  });
+
+  await firePush(listeners, { id: 'msg-1', topic: 'alerts', message: 'x', title: 'x', priority: 3 });
+
+  const real = calls.shown.filter((s) => s.options.tag !== 'pigeon-ack');
+  assert.equal(real.length, 0, 'no real toast for an already-handled id');
+  const acks = calls.shown.filter((s) => s.options.tag === 'pigeon-ack');
+  assert.equal(acks.length, 1, 'exactly one silent ack per push event');
+  assert.equal(acks[0].options.silent, true);
+  assert.deepEqual(closed, ['msg-1'], 'the matching shade entry is closed');
+});
+
+test('push: a snooze wake-up whose until has passed shows once and clears the handled row', async () => {
+  const now = 1_000_000_000;
+  const { calls, listeners } = loadSW({
+    now,
+    handledById: { 'msg-1': { id: 'msg-1', topic: 'alerts', reason: 'snoozed', until: 900_000 } },
+  });
+
+  await firePush(listeners, {
+    web_push: 8030,
+    notification: { title: 'x', body: 'y', silent: false, app_badge: '1' },
+    pigeon: { id: 'msg-1', topic: 'alerts', message: 'y', title: 'x', priority: 3, snooze: true },
+  });
+
+  assert.equal(calls.shown.length, 1, 'the wake-up is shown');
+  assert.equal(calls.shown[0].options.tag, 'pigeon-snooze:msg-1');
+  assert.equal(calls.shown[0].options.renotify, true);
+  assert.deepEqual(calls.deletedHandled, ['msg-1'], 'the spent snooze row is dropped');
+});
+
+test('notificationclose records handled (dismissed) in addition to the engagement POST', async () => {
+  const { calls, listeners } = loadSW();
+  const data = { topic: 'alerts', id: 'msg-1' };
+  await fireNotificationEvent(listeners, 'notificationclose', data);
+  assert.equal(calls.handled.length, 1);
+  assert.equal(calls.handled[0].reason, 'dismissed');
+  assert.equal(calls.handled[0].topic, 'alerts');
 });

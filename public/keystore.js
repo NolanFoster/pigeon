@@ -9,7 +9,7 @@
 
 (function (root) {
   const DB_NAME = 'pigeon';
-  const DB_VERSION = 4;
+  const DB_VERSION = 5;
   const STORE_KEYS = 'topic_keys';
   const STORE_MESSAGES = 'topic_messages';
   // Origin-wide audible budget (#50): a single row recording when the last
@@ -22,6 +22,17 @@
   // retried once on the next push / notificationclick. Keyed by message id so
   // at most one pending row exists per message.
   const STORE_ENGAGEMENT = 'pigeon_engagement';
+  // Handled-message ledger (#105): which message ids this device has already
+  // opened, dismissed, or snoozed, so a later push for that id is closed
+  // instead of re-toasted. Keyed by message id (ids are UUIDs, unique across
+  // topics). Snoozed rows carry `until` (unix seconds); opened/dismissed rows
+  // carry no `until` and mean "handled for good".
+  const STORE_HANDLED = 'pigeon_handled';
+  // A phone, not a calendar: keep at most this many pending snoozes per device.
+  const MAX_HANDLED_SNOOZES = 20;
+  // Snooze POST retry queue (#105): a failed /push/snooze is retried once on
+  // the next push event, the way #66 queues engagement. Keyed by message id.
+  const STORE_SNOOZE = 'pigeon_snooze';
 
   function open() {
     return new Promise((resolve, reject) => {
@@ -39,6 +50,12 @@
         }
         if (!db.objectStoreNames.contains(STORE_ENGAGEMENT)) {
           db.createObjectStore(STORE_ENGAGEMENT, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_HANDLED)) {
+          db.createObjectStore(STORE_HANDLED, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_SNOOZE)) {
+          db.createObjectStore(STORE_SNOOZE, { keyPath: 'id' });
         }
       };
       req.onsuccess = () => resolve(req.result);
@@ -153,10 +170,86 @@
     db.close();
   }
 
+  function getAllFrom(store) {
+    return new Promise((resolve, reject) => {
+      const req = store.getAll();
+      req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  // Record that this device handled a message (#105). `reason` is opened |
+  // dismissed | snoozed. Snoozed rows carry `until` (unix seconds) and are
+  // capped at MAX_HANDLED_SNOOZES: a 21st replaces the soonest — this is a
+  // phone, not a calendar.
+  async function putHandled(topic, id, reason, until) {
+    const db = await open();
+    const tx = db.transaction(STORE_HANDLED, 'readwrite');
+    const store = tx.objectStore(STORE_HANDLED);
+    if (reason === 'snoozed') {
+      const all = await getAllFrom(store);
+      const snoozes = all
+        .filter((r) => typeof r.until === 'number')
+        .sort((a, b) => a.until - b.until);
+      if (snoozes.length >= MAX_HANDLED_SNOOZES) {
+        store.delete(snoozes[0].id);
+      }
+    }
+    store.put({ id, topic, reason, until, at: Date.now() });
+    await txPromise(tx);
+    db.close();
+  }
+
+  async function getHandled(id) {
+    const db = await open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_HANDLED, 'readonly');
+      const req = tx.objectStore(STORE_HANDLED).get(id);
+      req.onsuccess = () => { db.close(); resolve(req.result || null); };
+      req.onerror = () => { db.close(); reject(req.error); };
+    });
+  }
+
+  async function deleteHandled(id) {
+    const db = await open();
+    const tx = db.transaction(STORE_HANDLED, 'readwrite');
+    tx.objectStore(STORE_HANDLED).delete(id);
+    await txPromise(tx);
+    db.close();
+  }
+
+  async function putSnoozePending(topic, id, until) {
+    const db = await open();
+    const tx = db.transaction(STORE_SNOOZE, 'readwrite');
+    tx.objectStore(STORE_SNOOZE).put({ id, topic, until, queuedAt: Date.now() });
+    await txPromise(tx);
+    db.close();
+  }
+
+  async function getSnoozePending() {
+    const db = await open();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE_SNOOZE, 'readonly');
+      const req = tx.objectStore(STORE_SNOOZE).getAll();
+      req.onsuccess = () => { db.close(); resolve(req.result || []); };
+      req.onerror = () => { db.close(); reject(req.error); };
+    });
+  }
+
+  async function deleteSnoozePending(id) {
+    const db = await open();
+    const tx = db.transaction(STORE_SNOOZE, 'readwrite');
+    tx.objectStore(STORE_SNOOZE).delete(id);
+    await txPromise(tx);
+    db.close();
+  }
+
   root.PigeonKeystore = {
     putTopicKey, getTopicKey, deleteTopicKey,
     putTopicMessages, getTopicMessages, deleteTopicMessages,
     getLastAudibleAt, setLastAudibleAt,
     putEngagementPending, getEngagementPending, deleteEngagementPending,
+    putHandled, getHandled, deleteHandled,
+    putSnoozePending, getSnoozePending, deleteSnoozePending,
   };
 })(typeof self !== 'undefined' ? self : window);

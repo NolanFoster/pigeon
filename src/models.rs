@@ -160,6 +160,20 @@ pub fn network_prefix(ip: &str) -> Option<String> {
     }
 }
 
+/// Constant-time byte comparison. Used for the snooze possession check (#105):
+/// the subscription's auth secret is a credential, and its comparison must not
+/// leak length or prefix through timing.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// sha256 of an arbitrary UTF-8 string, hex-encoded (64 chars). Used for every
 /// credential hash we persist — endpoint_hash (receipts, engagement) and
 /// prefix_hash (per-network slot cap) — so a raw credential never reaches D1.
@@ -272,6 +286,20 @@ pub struct EngagementRequest {
     pub id: String,
     pub event: String,
     pub endpoint: String,
+}
+
+/// The JSON body the service worker POSTs to `/:topic/push/snooze` (#105).
+/// `id` is the message to defer; `until` is a unix-seconds wake-up time in
+/// [now + 5 min, now + 18 h]. `endpoint` + `auth` prove possession of the
+/// subscription (#77): the browser's auth secret, not the bare endpoint URL,
+/// is what may schedule a wake-up. A topic-knower who lacks the auth secret
+/// cannot schedule pushes to someone else's phone.
+#[derive(Debug, Deserialize)]
+pub struct SnoozeRequest {
+    pub id: String,
+    pub until: i64,
+    pub endpoint: String,
+    pub auth: String,
 }
 
 /// One message row of `GET /:topic/push/engagement`. Aggregate only — never a

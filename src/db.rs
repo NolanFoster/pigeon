@@ -759,6 +759,120 @@ pub async fn delete_push_subscriptions_by_endpoint(
     Ok(())
 }
 
+/// The stored `auth` secret of the (topic, endpoint) subscription, if one
+/// exists (#77 possession). Only the browser that registered the subscription
+/// knows this secret, so a match proves the caller is that browser — not
+/// merely someone who knows the topic and guessed an endpoint URL.
+pub async fn get_push_subscription_auth(
+    db: &D1Database,
+    topic: &str,
+    endpoint: &str,
+) -> Result<Option<String>> {
+    #[derive(serde::Deserialize)]
+    struct AuthRow {
+        auth: String,
+    }
+    let stmt = db.prepare(
+        "SELECT auth FROM push_subscriptions WHERE topic = ?1 AND endpoint = ?2 LIMIT 1",
+    );
+    let result = stmt
+        .bind(&[JsValue::from_str(topic), JsValue::from_str(endpoint)])?
+        .first::<AuthRow>(None)
+        .await?;
+    Ok(result.map(|r| r.auth))
+}
+
+/// One pending snooze row (#105). `endpoint_hash` is sha256(endpoint); the raw
+/// credential never reaches D1 and no API returns it.
+#[derive(serde::Deserialize)]
+pub struct SnoozeRow {
+    pub endpoint_hash: String,
+    pub message_id: String,
+    #[allow(dead_code)] // carried for ordering/debug; wake-up groups by message_id
+    pub until: i64,
+}
+
+/// Insert or replace the pending snooze for (topic, endpoint, message). One
+/// pending snooze per (subscription, message): a second POST replaces `until`
+/// rather than scheduling a second wake-up.
+pub async fn upsert_push_snooze(
+    db: &D1Database,
+    topic: &str,
+    endpoint_hash: &str,
+    message_id: &str,
+    until: i64,
+) -> Result<()> {
+    let now = (Date::now().as_millis() / 1000) as i64;
+    let stmt = db.prepare(
+        "INSERT INTO push_snooze (topic, endpoint_hash, message_id, until, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(topic, endpoint_hash, message_id) DO UPDATE SET until = excluded.until",
+    );
+    stmt.bind(&[
+        JsValue::from_str(topic),
+        JsValue::from_str(endpoint_hash),
+        JsValue::from_str(message_id),
+        JsValue::from(until as f64),
+        JsValue::from(now as f64),
+    ])?
+    .run()
+    .await?;
+    Ok(())
+}
+
+/// Snooze rows whose `until` has arrived (or passed) for one topic, oldest
+/// first. The Durable Object room wakes on the earliest one and re-arms for the
+/// next.
+pub async fn get_due_snoozes(
+    db: &D1Database,
+    topic: &str,
+    now: i64,
+) -> Result<Vec<SnoozeRow>> {
+    let stmt = db.prepare(
+        "SELECT endpoint_hash, message_id, until FROM push_snooze
+         WHERE topic = ?1 AND until <= ?2 ORDER BY until ASC",
+    );
+    let result: D1Result = stmt
+        .bind(&[JsValue::from_str(topic), JsValue::from(now as f64)])?
+        .all()
+        .await?;
+    result.results()
+}
+
+/// The earliest pending `until` on a topic, or None when nothing is snoozed.
+/// The alarm is armed at this instant; a wake-up re-arms at the next one.
+pub async fn earliest_snooze_until(db: &D1Database, topic: &str) -> Result<Option<i64>> {
+    let stmt = db.prepare(
+        "SELECT MIN(until) as until FROM push_snooze WHERE topic = ?1",
+    );
+    let result = stmt
+        .bind(&[JsValue::from_str(topic)])?
+        .first::<i64>(Some("until"))
+        .await?;
+    Ok(result)
+}
+
+/// Remove one snooze row after its wake-up was delivered (or its message or
+/// subscription disappeared).
+pub async fn delete_push_snooze(
+    db: &D1Database,
+    topic: &str,
+    endpoint_hash: &str,
+    message_id: &str,
+) -> Result<()> {
+    let stmt = db.prepare(
+        "DELETE FROM push_snooze WHERE topic = ?1 AND endpoint_hash = ?2 AND message_id = ?3",
+    );
+    stmt.bind(&[
+        JsValue::from_str(topic),
+        JsValue::from_str(endpoint_hash),
+        JsValue::from_str(message_id),
+    ])?
+    .run()
+    .await?;
+    Ok(())
+}
+
 /// Record one delivery attempt. The endpoint is stored only as a sha256 hash —
 /// never the URL itself. One attempt is one row until #55's deferred retry
 /// lands; that retry will upsert on (message_id, endpoint_hash) instead of

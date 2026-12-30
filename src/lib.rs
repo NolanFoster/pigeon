@@ -228,6 +228,7 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         .get_async("/:topic/push/receipts", routes::push::receipts)
         .post_async("/:topic/push/engagement", routes::push::engagement_post)
         .get_async("/:topic/push/engagement", routes::push::engagement_get)
+        .post_async("/:topic/push/snooze", routes::push::snooze_post)
         .get_async("/push/budget", routes::push::budget)
         .get_async("/:topic/sse", routes::subscribe::handle)
         .delete_async("/:topic/messages", routes::poll::delete)

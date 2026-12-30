@@ -1,13 +1,19 @@
 use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use worker::*;
 
-use crate::{db, models::validate_topic};
+use crate::db;
+use crate::models::{sha256_hex, validate_topic, PushSubscriptionRecord};
 
 // Hard cap on concurrent WebSocket connections per topic. An attacker could
 // otherwise sit on unlimited open sockets and pin DO memory. 256 leaves room
 // for legitimate multi-tab/multi-device use while bounding the worst case.
 const MAX_CONNECTIONS: usize = 256;
+
+// Key under which the room remembers the topic it was created for, so the
+// `alarm()` callback (which receives no request URL) can find it.
+const TOPIC_KEY: &str = "topic";
 
 #[durable_object]
 pub struct TopicRoom {
@@ -32,8 +38,23 @@ impl DurableObject for TopicRoom {
         match &*path {
             "/connect" => self.handle_connect(&url).await,
             "/broadcast" => self.handle_broadcast(&mut req).await,
+            "/alarm" => self.handle_alarm(&url).await,
             _ => Response::error("Not found", 404),
         }
+    }
+
+    // A snooze wake-up (#105) is the only push this worker sends on its own
+    // clock. The alarm is one per topic, armed at the earliest pending `until`.
+    // When it fires, re-send the stored message to exactly the subscriptions
+    // that snoozed it, then re-arm for the next `until`.
+    async fn alarm(&self) -> Result<Response> {
+        let topic = match self.state.storage().get::<String>(TOPIC_KEY).await {
+            Ok(Some(t)) => t,
+            _ => return Response::ok("no-topic"),
+        };
+        let now = (Date::now().as_millis() / 1000) as i64;
+        self.run_snooze_wakeup(&topic, now).await?;
+        Response::ok("ok")
     }
 }
 
@@ -77,6 +98,13 @@ impl TopicRoom {
         // this socket in the broadcast list or have its message included in the
         // replay, eliminating the otherwise unavoidable subscribe/publish gap.
         self.connections.borrow_mut().push(server.clone());
+
+        if let Some(topic) = &topic {
+            // Remember the topic so the alarm callback can find it.
+            if let Err(e) = self.state.storage().put(TOPIC_KEY, topic.clone()).await {
+                console_log!("DO: could not remember topic: {:?}", e);
+            }
+        }
 
         if let (Some(topic), Some(since)) = (&topic, &since) {
             if validate_topic(topic).is_ok() {
@@ -122,4 +150,192 @@ impl TopicRoom {
 
         Response::ok("ok")
     }
+
+    /// Re-arm the room's single alarm at the earliest pending snooze on the
+    /// topic (or clear it when nothing is snoozed). Called after a snooze is
+    /// scheduled and again after a wake-up delivers.
+    async fn handle_alarm(&self, url: &Url) -> Result<Response> {
+        let topic = match url
+            .query_pairs()
+            .find(|(k, _)| k == "topic")
+            .map(|(_, v)| v.to_string())
+        {
+            Some(t) if validate_topic(&t).is_ok() => t,
+            _ => return Response::error("topic invalid", 400),
+        };
+
+        if let Err(e) = self.state.storage().put(TOPIC_KEY, topic.clone()).await {
+            console_log!("DO: could not remember topic: {:?}", e);
+        }
+
+        let db = self.env.d1("DB")?;
+        self.arm_at_earliest(&db, &topic).await
+    }
+
+    async fn arm_at_earliest(&self, db: &D1Database, topic: &str) -> Result<Response> {
+        match db::earliest_snooze_until(db, topic).await {
+            Ok(Some(until)) => {
+                // set_alarm takes a *relative* offset (ms from now). Never arm
+                // in the past — that would fire immediately and spin.
+                let offset_ms = snooze_offset_ms(until);
+                self.state.storage().set_alarm(offset_ms).await?;
+                Response::ok("armed")
+            }
+            Ok(None) => {
+                self.state.storage().delete_alarm().await?;
+                Response::ok("cleared")
+            }
+            Err(e) => {
+                console_log!("DO: snooze alarm read failed: {:?}", e);
+                Response::error("alarm read failed", 500)
+            }
+        }
+    }
+
+    async fn run_snooze_wakeup(&self, topic: &str, now: i64) -> Result<()> {
+        let db = self.env.d1("DB")?;
+        let due = db::get_due_snoozes(&db, topic, now).await?;
+        if due.is_empty() {
+            // Fired with nothing due (clock skew, a replaced `until`): just
+            // re-arm at the next pending time rather than spinning.
+            return self.arm_and_forget(&db, topic).await;
+        }
+
+        let subscriptions = db::get_push_subscriptions(&db, topic).await?;
+        let by_hash: HashMap<String, PushSubscriptionRecord> = subscriptions
+            .into_iter()
+            .map(|s| (sha256_hex(&s.endpoint), s))
+            .collect();
+
+        // Group the due rows by message id, keeping the endpoint_hash list.
+        let mut per_message: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for row in &due {
+            per_message
+                .entry(row.message_id.clone())
+                .or_default()
+                .push(row.endpoint_hash.clone());
+        }
+
+        let paused = crate::budget::is_paused(&db, now).await?;
+        let mut kept_for_pause = false;
+
+        for (message_id, hashes) in per_message {
+            // The snooze of a pruned message is a no-op: drop the rows.
+            let msg = match db::get_message(&db, topic, &message_id).await? {
+                Some(m) => m,
+                None => {
+                    for h in &hashes {
+                        let _ = db::delete_push_snooze(&db, topic, h, &message_id).await;
+                    }
+                    continue;
+                }
+            };
+
+            // Only still-registered subscriptions get a wake-up; unsubscribed
+            // rows are dropped.
+            let live: HashSet<String> = by_hash.keys().cloned().collect();
+            let mut due_subs: Vec<PushSubscriptionRecord> = Vec::new();
+            for h in &hashes {
+                if let Some(sub) = by_hash.get(h) {
+                    due_subs.push(sub.clone());
+                } else if !live.contains(h) {
+                    let _ = db::delete_push_snooze(&db, topic, h, &message_id).await;
+                }
+            }
+
+            if due_subs.is_empty() {
+                continue;
+            }
+
+            let n = due_subs.len() as i64;
+            let (scheduled, skipped_now): (i64, i64) = if paused && msg.priority < 5 {
+                // The origin is paused: a snooze wake-up waits, it does not
+                // jump the queue (#61).
+                kept_for_pause = true;
+                (0, n)
+            } else if paused && msg.priority == 5 {
+                // A fire-alert still goes out during a pause, but only once.
+                (if n > 0 { 1 } else { 0 }, (n - 1).max(0))
+            } else {
+                (n, 0)
+            };
+
+            if scheduled > 0 {
+                let snapshot =
+                    crate::budget::apply_schedule(&db, now, scheduled, skipped_now).await?;
+                let to_attempt: Vec<PushSubscriptionRecord> =
+                    due_subs.into_iter().take(scheduled as usize).collect();
+                let env = self.env.clone();
+                let msg = msg.clone();
+                let day = snapshot.day.clone();
+                if let Err(e) =
+                    crate::webpush::send_push_to_topic_redelivery(&env, &msg, &to_attempt, &day)
+                        .await
+                {
+                    console_log!("Snooze wake-up push error: {:?}", e);
+                }
+                // Delivered (attempted) rows are spent; skipped rows stay.
+                for sub in &to_attempt {
+                    let _ = db::delete_push_snooze(
+                        &db,
+                        topic,
+                        &sha256_hex(&sub.endpoint),
+                        &message_id,
+                    )
+                    .await;
+                }
+            } else if skipped_now > 0 {
+                // Record the deliberate skip against the budget, keep the rows.
+                let _ = crate::budget::apply_schedule(&db, now, 0, skipped_now).await;
+            }
+        }
+
+        if kept_for_pause {
+            // Wait out the pause, then try again. One short re-arm, not a spin:
+            // the pause is ~60s, and the alarm fires once more at the same
+            // earliest `until` (still past due). set_alarm takes a relative
+            // offset, so this is "PAUSE_SECS from now".
+            self.state
+                .storage()
+                .set_alarm(crate::budget::PAUSE_SECS * 1000)
+                .await?;
+        } else {
+            self.arm_and_forget(&db, topic).await?;
+        }
+        Ok(())
+    }
+
+    async fn arm_and_forget(&self, db: &D1Database, topic: &str) -> Result<()> {
+        match db::earliest_snooze_until(db, topic).await {
+            Ok(Some(until)) => {
+                let offset_ms = snooze_offset_ms(until);
+                self.state.storage().set_alarm(offset_ms).await?;
+            }
+            Ok(None) => {
+                self.state.storage().delete_alarm().await?;
+            }
+            Err(e) => {
+                console_log!("DO: snooze re-arm failed: {:?}", e);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Ask the topic's Durable Object room to re-arm its alarm at the earliest
+/// pending snooze. Used from the snooze POST handler.
+pub async fn arm_snooze_alarm(env: &Env, topic: &str) -> Result<()> {
+    let stub = env.durable_object("TOPIC_ROOM")?.id_from_name(topic)?.get_stub()?;
+    let url = format!("https://do/alarm?topic={}", topic);
+    let req = Request::new_with_init(&url, &RequestInit::new())?;
+    stub.fetch_with_request(req).await?;
+    Ok(())
+}
+
+/// Milliseconds-from-now to the wake-up instant. `set_alarm` takes a relative
+/// offset, so this is `until - now`, floored at one second so a past `until`
+/// (clock skew, a replaced row) still fires once rather than spinning.
+fn snooze_offset_ms(until: i64) -> i64 {
+    let now_ms = Date::now().as_millis() as i64;
+    (until.saturating_mul(1000) - now_ms).max(1000)
 }

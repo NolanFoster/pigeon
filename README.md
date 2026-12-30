@@ -102,6 +102,7 @@ message, one language.
 | `GET` | `/:topic/push/receipts?since=<ts>&id=<msg>` | Delivery receipts since a Unix timestamp (optionally one message); 24-hour window, newest 500 |
 | `POST` | `/:topic/push/engagement` | Report `opened` / `dismissed` for a message (service-worker only) |
 | `GET` | `/:topic/push/engagement?since=<ts>&id=<msg>` | Engagement aggregate since a Unix timestamp (optionally one message); 24-hour window, newest 500 |
+| `POST` | `/:topic/push/snooze` | Defer one message's toast (`{ id, until, endpoint, auth }`); requires possession of the subscription |
 | `GET` | `/push/budget` | Origin Web Push day count (`attempted`/`skipped`/`throttled`/`paused_until`/`warn`); no topic, no log |
 | `POST` | `/:topic/mcp` | MCP server for this topic (see [Agent message board](#agent-message-board-mcp)) |
 
@@ -382,6 +383,31 @@ next publish.
   republish to "fix" it — republishing spends the origin budget #61 counts.
 - `notificationclose` is unreliable (it does not fire for every UA, and not when
   the OS expires the toast); an absence is `pending`, never `ignored`.
+
+### Snooze and cross-device dismiss
+
+A toast offers **Snooze 1 hour** (and **Snooze until morning** where the
+platform allows a second action). Snooze closes the toast without opening the
+PWA, and one hour (or the next local 08:00) later this same subscription gets
+one push of the same message, tagged as a redelivery. Snooze is a one-shot
+answer to one message — it never changes mute, quiet hours, or min-priority.
+
+Dismissing or opening a message writes it to a per-device *handled* ledger, so
+the next push for that id is closed instead of re-toasted — a laptop that was
+offline does not re-toast an alert the phone already handled, without a
+dedicated "clear" push. A device that is fully asleep keeps its existing toast
+until the OS drops it or the user taps it; that is the W3C constraint (you
+cannot deliver a dismiss by a silent push), and it is acceptable — a stale toast
+on an asleep iPad is better than a second buzz on the phone that just dismissed
+it.
+
+- `POST /:topic/push/snooze` requires the subscription's auth secret, not just
+  the endpoint URL: a topic-knower cannot schedule a wake-up to someone else's
+  phone. A second POST for the same id replaces `until`; it never schedules a
+  second alarm. `until` must be between 5 minutes and 18 hours out.
+- The wake-up is a normal fan-out (same urgency mapping, same origin budget).
+  For an encrypted message it reuses the ciphertext envelope — the alarm carries
+  no plaintext and the service worker decrypts as on any other push.
 
 ### Fan-out deadlines and per-network slots
 

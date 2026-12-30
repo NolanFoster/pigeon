@@ -2,8 +2,8 @@ use worker::*;
 
 use crate::db;
 use crate::models::{
-    sha256_hex, validate_push_endpoint, validate_topic, EngagementRequest, PushSubscriptionRequest,
-    PushUnsubscribeRequest,
+    constant_time_eq, sha256_hex, validate_push_endpoint, validate_topic, EngagementRequest,
+    PushSubscriptionRequest, PushUnsubscribeRequest, SnoozeRequest,
 };
 
 pub async fn vapid_key(_req: Request, ctx: RouteContext<Context>) -> Result<Response> {
@@ -345,4 +345,76 @@ pub async fn engagement_get(req: Request, ctx: RouteContext<Context>) -> Result<
     let d1 = ctx.env.d1("DB")?;
     let messages = db::get_push_engagement(&d1, &topic, since, id.as_deref()).await?;
     Response::from_json(&serde_json::json!({ "messages": messages }))
+}
+
+/// Snooze window (#105): a wake-up may be scheduled between 5 minutes and 18
+/// hours from now. 5 minutes keeps a queued retry from re-arming into the past;
+/// 18 hours is the "until morning" ceiling the service worker also enforces.
+const SNOOZE_MIN_SECS: i64 = 5 * 60;
+const SNOOZE_MAX_SECS: i64 = 18 * 3600;
+const SNOOZE_BODY_MAX_BYTES: usize = 1024;
+
+/// POST /:topic/push/snooze (#105). The service worker defers one toast: the
+/// caller proves possession of a subscription on the topic (#77) with the
+/// browser's auth secret — never the bare endpoint URL — and the worker records
+/// one pending snooze per (subscription, message). A second POST replaces
+/// `until`; it never schedules a second wake-up. The topic room's Durable
+/// Object re-arms its single alarm at the earliest pending `until`.
+pub async fn snooze_post(mut req: Request, ctx: RouteContext<Context>) -> Result<Response> {
+    let topic = ctx.param("topic").unwrap().to_string();
+    validate_topic(&topic)?;
+
+    let body = req.text().await?;
+    if body.len() > SNOOZE_BODY_MAX_BYTES {
+        return Response::error("body too large", 400);
+    }
+    // A malformed body is a client error, not a server fault: the Workers
+    // runtime turns a RustError into a 500, so surface parse failures as 400.
+    let snooze: SnoozeRequest = match serde_json::from_str(&body) {
+        Ok(snooze) => snooze,
+        Err(_) => return Response::error("invalid snooze body", 400),
+    };
+
+    if snooze.id.is_empty() || snooze.id.len() > 128 {
+        return Response::error("id invalid", 400);
+    }
+    if snooze.endpoint.is_empty() || snooze.endpoint.len() > 512 {
+        return Response::error("endpoint invalid", 400);
+    }
+    if snooze.auth.is_empty() || snooze.auth.len() > 512 {
+        return Response::error("auth invalid", 400);
+    }
+
+    let d1 = ctx.env.d1("DB")?;
+    let now = (Date::now().as_millis() / 1000) as i64;
+
+    // `id` must be a message that still exists on this topic. A snooze of a
+    // pruned message is a no-op; the client treats 404 as "nothing to do".
+    if db::get_message(&d1, &topic, &snooze.id).await?.is_none() {
+        return Response::error("not found", 404);
+    }
+
+    // `until` between 5 minutes and 18 hours from now.
+    if snooze.until < now + SNOOZE_MIN_SECS || snooze.until > now + SNOOZE_MAX_SECS {
+        return Response::error("until out of range", 400);
+    }
+
+    // Possession (#77): the auth secret must match the stored subscription's.
+    // A topic-knower who only guessed an endpoint URL cannot schedule a wake-up
+    // to someone else's phone.
+    let possessed = match db::get_push_subscription_auth(&d1, &topic, &snooze.endpoint).await? {
+        Some(stored) => constant_time_eq(stored.as_bytes(), snooze.auth.as_bytes()),
+        None => false,
+    };
+    if !possessed {
+        return Response::error("forbidden", 403);
+    }
+
+    let endpoint_hash = sha256_hex(&snooze.endpoint);
+    db::upsert_push_snooze(&d1, &topic, &endpoint_hash, &snooze.id, snooze.until).await?;
+
+    // Arm the topic room's single alarm at the earliest pending `until`.
+    crate::durable::topic::arm_snooze_alarm(&ctx.env, &topic).await?;
+
+    Response::from_json(&serde_json::json!({ "ok": true }))
 }
