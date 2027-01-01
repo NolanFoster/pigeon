@@ -45,6 +45,7 @@ curl -H "X-Markdown: 1" \
 | `X-Title` | Message title | Topic name | 1024 bytes |
 | `X-Priority` | 1 (min) to 5 (max) | 3 | 1–5 |
 | `X-Tags` | Comma-separated tags | — | 512 bytes (combined) |
+| `X-Icon` | Bundled shade icon name or emoji (see below) | first mapped tag, else the app icon | 32 bytes, no URLs |
 | `X-Click` | URL to open on notification click | — | — |
 | `X-Markdown` | Set to `1` to enable markdown rendering | 0 | — |
 | `X-Language` | BCP 47 language tag for the message (`en-GB`) | — | one tag, ≤35 chars |
@@ -67,6 +68,19 @@ meant them. An invalid `X-Language` is rejected the same way (`language
 invalid`). This names the voice for screen readers and the OS summarizer; it is
 not a translation feature, and there is no per-subscriber language — one
 message, one language.
+
+**Shade icon.** `X-Icon` (alias `Icon`) paints the collapsed shade row with a
+bundled, same-origin icon, so a backup failure and a doorbell are not visually
+identical. It takes one of six names — `warning`, `success`, `failure`, `info`,
+`lock`, `bell` — or an emoji that maps to one (`⚠️`/`skull`/`💀` → `warning`,
+`✅`/`tada`/`🎉` → `success`, `❌`/`error`/`x`/`🚨` → `failure`,
+`ℹ️`/`information_source` → `info`, `🔒` → `lock`, `🔔` → `bell`). `X-Icon`
+wins over a tag; with no `X-Icon`, the first `X-Tags` entry that maps wins; with
+neither, the default `/icon-192.png` is used. An unknown name is not an error:
+it falls back to the tag map (then the default) and the response carries
+`X-Icon-Ignored: 1`. A URL value is rejected with 400 `icon url not allowed` —
+the service worker never fetches a publisher-chosen host, because that fetch
+would fire from every subscriber's browser on every toast.
 
 > **Android 16+ audible budget.** On Android 16+, Notification Cooldown
 > (Notification Intelligence in Android 17) gives each app about one

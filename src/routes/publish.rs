@@ -5,8 +5,8 @@ use worker::wasm_bindgen::JsValue;
 use crate::budget::BudgetSnapshot;
 use crate::db;
 use crate::models::{
-    normalize_tags, valid_author, valid_language_tag, valid_message_id, validate_topic, Message,
-    PushSubscriptionRecord,
+    is_icon_url, normalize_tags, resolve_icon, valid_author, valid_language_tag, valid_message_id,
+    validate_topic, Message, PushSubscriptionRecord, ICON_MAX_BYTES,
 };
 
 // ntfy 2.28 field caps. Titles and tags are fan-out amplifiers: every
@@ -30,6 +30,9 @@ pub struct PublishInput {
     pub image: Option<String>,
     pub markdown: bool,
     pub language: Option<String>,
+    /// X-Icon: an explicit bundled icon name or emoji. Resolved against the
+    /// closed map (falling back to X-Tags) before it is stored on the message.
+    pub icon: Option<String>,
     pub priority: u8,
     /// Store and broadcast, but do not fan out Web Push (X-Push: 0).
     pub push_off: bool,
@@ -74,6 +77,9 @@ pub struct Published {
     pub scheduled: i64,
     pub paused: bool,
     pub snapshot: BudgetSnapshot,
+    /// The publisher set X-Icon but the value did not resolve to a bundled
+    /// name; the response echoes `X-Icon-Ignored: 1` so a script can see it.
+    pub icon_ignored: bool,
 }
 
 /// Validate the content fields. The caps apply to the plaintext path only —
@@ -99,6 +105,20 @@ fn validate(input: &PublishInput) -> std::result::Result<(), PublishError> {
     }
     if input.reply_to.as_deref().is_some_and(|r| !valid_message_id(r)) {
         return Err(invalid(400, "reply_to invalid"));
+    }
+    // X-Icon is a closed map of bundled names: cap the value, refuse control
+    // characters, and reject URL shapes outright (a URL here would be fetched
+    // by every subscriber's browser when the toast is shown).
+    if let Some(icon) = input.icon.as_deref() {
+        if icon.len() > ICON_MAX_BYTES {
+            return Err(invalid(400, "icon invalid"));
+        }
+        if icon.chars().any(|c| c.is_control()) {
+            return Err(invalid(400, "icon invalid"));
+        }
+        if is_icon_url(icon) {
+            return Err(invalid(400, "icon url not allowed"));
+        }
     }
     if input.encrypted {
         return Ok(());
@@ -214,6 +234,12 @@ pub async fn publish(
 
     let now = Date::now().as_millis() / 1000;
 
+    // Resolve the shade icon from X-Icon (wins) then X-Tags. The result is a
+    // bundled name or None; the service worker maps it and never fetches a
+    // third party. For E2EE it rides as delivery metadata next to priority and
+    // tags (same leak class as X-Tags), not inside the ciphertext.
+    let (icon, icon_ignored) = resolve_icon(input.icon.as_deref(), input.tags.as_deref());
+
     let mut msg = Message {
         id: Uuid::new_v4().to_string(),
         topic: topic.clone(),
@@ -226,6 +252,7 @@ pub async fn publish(
         markdown,
         encrypted: input.encrypted,
         language,
+        icon,
         seq: None,
         author,
         reply_to,
@@ -337,7 +364,7 @@ pub async fn publish(
         });
     }
 
-    Ok(Published { msg, scheduled, paused, snapshot })
+    Ok(Published { msg, scheduled, paused, snapshot, icon_ignored })
 }
 
 /// POST a JSON event to the topic's Durable Object for WebSocket fan-out.
@@ -388,6 +415,7 @@ pub async fn handle(mut req: Request, ctx: RouteContext<Context>) -> Result<Resp
                 .map(|v| v == "1" || v == "true" || v == "yes")
                 .unwrap_or(false),
             language: headers.get("X-Language")?.or(headers.get("Language")?),
+            icon: headers.get("X-Icon")?.or(headers.get("Icon")?),
             priority,
             push_off: false,
             author: headers.get("X-Author")?.or(headers.get("Author")?),
@@ -430,7 +458,7 @@ pub async fn handle(mut req: Request, ctx: RouteContext<Context>) -> Result<Resp
 
     input.body = req.text().await?;
 
-    let Published { msg, scheduled, paused, snapshot } =
+    let Published { msg, scheduled, paused, snapshot, icon_ignored } =
         match publish(&ctx.env, &ctx.data, input).await {
             Ok(p) => p,
             Err(PublishError::Invalid(status, m)) => return Response::error(m, status),
@@ -439,6 +467,9 @@ pub async fn handle(mut req: Request, ctx: RouteContext<Context>) -> Result<Resp
 
     let resp = Response::from_json(&msg)?;
     resp.headers().set("X-Message-Id", &msg.id)?;
+    if icon_ignored {
+        resp.headers().set("X-Icon-Ignored", "1")?;
+    }
     resp.headers().set("X-Push-Attempted", &scheduled.to_string())?;
     resp.headers().set("X-Push-Budget-Day", &snapshot.day)?;
     resp.headers().set("X-Push-Attempted-Today", &snapshot.attempted.to_string())?;

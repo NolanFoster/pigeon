@@ -10,7 +10,7 @@ const REPLAY_MAX: usize = 500;
 
 // Every message SELECT reads the same columns, so MessageRow has one shape.
 const MESSAGE_COLUMNS: &str = "id, topic, title, message, priority, tags, click, image, markdown, \
-     language, seq, author, reply_to, created_at";
+     language, icon, seq, author, reply_to, created_at";
 
 /// Insert a message and return the per-topic `seq` it was given.
 ///
@@ -33,13 +33,13 @@ pub async fn insert_message(db: &D1Database, msg: &Message, replaces: Option<&st
         )
         .bind(&[JsValue::from_str(&msg.topic)])?;
     let insert = db.prepare(
-        "INSERT INTO messages (id, topic, title, message, priority, tags, click, image, markdown, language, author, reply_to, created_at, seq, posted_seq)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+        "INSERT INTO messages (id, topic, title, message, priority, tags, click, image, markdown, language, icon, author, reply_to, created_at, seq, posted_seq)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
                  (SELECT last_seq FROM topic_seq WHERE topic = ?2),
                  -- An edit under the same author keeps the original's posting
                  -- position (see migration 0010); a new post leaves it NULL.
                  (SELECT COALESCE(posted_seq, seq) FROM messages
-                   WHERE topic = ?2 AND id = ?14 AND author IS ?11))
+                   WHERE topic = ?2 AND id = ?15 AND author IS ?12))
          RETURNING seq",
     );
     let insert = insert.bind(&[
@@ -53,6 +53,7 @@ pub async fn insert_message(db: &D1Database, msg: &Message, replaces: Option<&st
         msg.image.as_deref().map_or(JsValue::NULL, JsValue::from_str),
         JsValue::from(if msg.markdown { 1.0 } else { 0.0 }),
         msg.language.as_deref().map_or(JsValue::NULL, JsValue::from_str),
+        msg.icon.as_deref().map_or(JsValue::NULL, JsValue::from_str),
         msg.author.as_deref().map_or(JsValue::NULL, JsValue::from_str),
         msg.reply_to.as_deref().map_or(JsValue::NULL, JsValue::from_str),
         JsValue::from(msg.created_at as f64),
@@ -549,7 +550,7 @@ pub async fn list_tasks(
          ),
          tasks AS (
              SELECT m.id, m.topic, m.title, m.message, m.priority, m.tags, m.click, m.image,
-                    m.markdown, m.language, m.seq, m.author, m.reply_to, m.created_at,
+                    m.markdown, m.language, m.icon, m.seq, m.author, m.reply_to, m.created_at,
                     c.claimed_by, c.expires_at AS claim_expires_at,
                     (m.id IN (SELECT ref FROM markers)) AS done,
                     (SELECT f.author FROM messages f
@@ -1202,6 +1203,7 @@ struct MessageRow {
     image: Option<String>,
     markdown: i32,
     language: Option<String>,
+    icon: Option<String>,
     seq: Option<i64>,
     author: Option<String>,
     reply_to: Option<String>,
@@ -1224,6 +1226,7 @@ impl From<MessageRow> for Message {
             // the envelope shape of `message`.
             encrypted: false,
             language: row.language,
+            icon: row.icon,
             seq: row.seq,
             author: row.author,
             reply_to: row.reply_to,
@@ -1244,6 +1247,7 @@ struct TaskRow {
     image: Option<String>,
     markdown: i32,
     language: Option<String>,
+    icon: Option<String>,
     seq: Option<i64>,
     author: Option<String>,
     reply_to: Option<String>,
@@ -1267,6 +1271,7 @@ impl From<TaskRow> for Task {
             image: r.image,
             markdown: r.markdown,
             language: r.language,
+            icon: r.icon,
             seq: r.seq,
             author: r.author,
             reply_to: r.reply_to,
