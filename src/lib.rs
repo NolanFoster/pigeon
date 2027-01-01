@@ -39,6 +39,12 @@ const SCREENSHOT_NARROW: &[u8] = include_bytes!("../public/screenshot-narrow.png
 const FAVICON: &[u8] = include_bytes!("../public/favicon.png");
 const LOGO: &[u8] = include_bytes!("../public/logo.png");
 const BADGE: &[u8] = include_bytes!("../public/badge.png");
+const ICON_WARNING: &[u8] = include_bytes!("../public/icons/warning.png");
+const ICON_SUCCESS: &[u8] = include_bytes!("../public/icons/success.png");
+const ICON_FAILURE: &[u8] = include_bytes!("../public/icons/failure.png");
+const ICON_INFO: &[u8] = include_bytes!("../public/icons/info.png");
+const ICON_LOCK: &[u8] = include_bytes!("../public/icons/lock.png");
+const ICON_BELL: &[u8] = include_bytes!("../public/icons/bell.png");
 
 // CSP: scripts and styles all come from self. Inline styles are allowed
 // because Toast UI Editor injects them at runtime; nothing in our own code
@@ -194,7 +200,13 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         | "/screenshot-wide.png"
         | "/screenshot-narrow.png"
         | "/logo.png"
-        | "/badge.png" => {
+        | "/badge.png"
+        | "/icons/warning.png"
+        | "/icons/success.png"
+        | "/icons/failure.png"
+        | "/icons/info.png"
+        | "/icons/lock.png"
+        | "/icons/bell.png" => {
             let data = match path.as_str() {
                 "/favicon.ico" | "/favicon.png" => FAVICON,
                 "/icon-192.png" => ICON_192,
@@ -206,6 +218,12 @@ async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
                 "/screenshot-narrow.png" => SCREENSHOT_NARROW,
                 "/logo.png" => LOGO,
                 "/badge.png" => BADGE,
+                "/icons/warning.png" => ICON_WARNING,
+                "/icons/success.png" => ICON_SUCCESS,
+                "/icons/failure.png" => ICON_FAILURE,
+                "/icons/info.png" => ICON_INFO,
+                "/icons/lock.png" => ICON_LOCK,
+                "/icons/bell.png" => ICON_BELL,
                 _ => unreachable!(),
             };
             let headers = Headers::new();

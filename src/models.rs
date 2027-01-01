@@ -195,6 +195,80 @@ pub fn prefix_hash(ip: &str) -> Option<String> {
     network_prefix(ip).map(|p| sha256_hex(&p))
 }
 
+/// Maximum accepted `X-Icon` value, in bytes. Icons are bundled, so the only
+/// thing a publisher may send is a short name or an emoji that maps to one.
+pub const ICON_MAX_BYTES: usize = 32;
+
+/// (canonical name, aliases). Aliases are the names and emoji that resolve to
+/// the icon: the bundled name itself, ntfy-style emoji shortcodes, and the
+/// emoji glyphs publishers already send in `X-Tags`.
+const ICON_MAP: [(&str, &[&str]); 6] = [
+    ("warning", &["warning", "⚠️", "skull", "💀"]),
+    ("success", &["success", "white_check_mark", "✅", "tada", "🎉"]),
+    ("failure", &["failure", "error", "x", "❌", "rotating_light", "🚨"]),
+    ("info", &["info", "information_source", "ℹ️"]),
+    ("lock", &["lock", "🔒"]),
+    ("bell", &["bell", "🔔"]),
+];
+
+fn icon_alias_matches(alias: &str, value: &str) -> bool {
+    if alias.is_ascii() {
+        alias.eq_ignore_ascii_case(value)
+    } else {
+        alias == value
+    }
+}
+
+/// Map a single `X-Icon` value (a bundled name or an emoji) to its canonical
+/// icon name, or `None` when it does not resolve.
+pub fn canonical_icon(value: &str) -> Option<&'static str> {
+    let v = value.trim();
+    if v.is_empty() {
+        return None;
+    }
+    ICON_MAP
+        .iter()
+        .find(|(_, aliases)| aliases.iter().any(|a| icon_alias_matches(a, v)))
+        .map(|(name, _)| *name)
+}
+
+/// The first tag that maps to a bundled icon, or `None`. Tags are also filters,
+/// and most of them are not icons, so unknown tags are simply skipped.
+pub fn icon_from_tags(tags: &str) -> Option<&'static str> {
+    tags.split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .find_map(canonical_icon)
+}
+
+/// True when an `X-Icon` value is URL-shaped. A URL here would be fetched by
+/// every subscriber's browser when the toast is shown (a tracking pixel and
+/// the SSRF cousin of the push-endpoint redirect rule), so it is rejected
+/// outright rather than half-shipped.
+pub fn is_icon_url(value: &str) -> bool {
+    let v = value.trim().to_ascii_lowercase();
+    v.starts_with("http:")
+        || v.starts_with("https:")
+        || v.starts_with("data:")
+        || v.starts_with("blob:")
+        || v.starts_with("//")
+}
+
+/// Resolve the shade icon from the explicit `X-Icon` value and the tags. The
+/// explicit value wins; an unknown explicit value falls back to the first
+/// mapped tag (then to the default) and sets `ignored` so the response can
+/// echo `X-Icon-Ignored: 1`.
+pub fn resolve_icon(explicit: Option<&str>, tags: Option<&str>) -> (Option<String>, bool) {
+    if let Some(v) = explicit {
+        if let Some(name) = canonical_icon(v) {
+            return (Some(name.to_string()), false);
+        }
+        let fallback = tags.and_then(icon_from_tags).map(str::to_string);
+        return (fallback, true);
+    }
+    (tags.and_then(icon_from_tags).map(str::to_string), false)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub id: String,
@@ -219,6 +293,11 @@ pub struct Message {
     // and the server never sees it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
+    // Resolved shade icon name (X-Icon / X-Tags), one of the six bundled names
+    // or None. A short name, never a URL: the service worker maps it to a
+    // same-origin /icons/<name>.png and never fetches a third party.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
     // Per-topic sequence number (migration 0008): strictly increasing in the
     // order messages became visible, never reused. The cursor agents page by;
     // `created_at` is second-granular and loses same-second messages.
@@ -375,6 +454,66 @@ mod tests {
         assert!(!valid_message_id("x' OR 1=1 --"));
         assert!(!valid_message_id("../etc"));
         assert!(!valid_message_id(&"a".repeat(65)));
+    }
+
+    #[test]
+    fn canonical_icon_resolves_names_and_emoji_case_insensitively() {
+        assert_eq!(canonical_icon("warning"), Some("warning"));
+        assert_eq!(canonical_icon("WARNING"), Some("warning"));
+        assert_eq!(canonical_icon("⚠️"), Some("warning"));
+        assert_eq!(canonical_icon("skull"), Some("warning"));
+        assert_eq!(canonical_icon("💀"), Some("warning"));
+        assert_eq!(canonical_icon("white_check_mark"), Some("success"));
+        assert_eq!(canonical_icon("🎉"), Some("success"));
+        assert_eq!(canonical_icon("error"), Some("failure"));
+        assert_eq!(canonical_icon("x"), Some("failure"));
+        assert_eq!(canonical_icon("🚨"), Some("failure"));
+        assert_eq!(canonical_icon("information_source"), Some("info"));
+        assert_eq!(canonical_icon("🔒"), Some("lock"));
+        assert_eq!(canonical_icon("🔔"), Some("bell"));
+        // Unknown names and the fire emoji from the docs example resolve to
+        // nothing (🔥 is not in the closed map).
+        assert_eq!(canonical_icon("🔥"), None);
+        assert_eq!(canonical_icon("not-a-name"), None);
+        assert_eq!(canonical_icon(""), None);
+        assert_eq!(canonical_icon("   "), None);
+        assert_eq!(canonical_icon("https://example.com/a.png"), None);
+    }
+
+    #[test]
+    fn icon_from_tags_takes_the_first_mapped_tag_and_skips_unknowns() {
+        assert_eq!(icon_from_tags("warning,skull"), Some("warning"));
+        assert_eq!(icon_from_tags("failure"), Some("failure"));
+        assert_eq!(icon_from_tags("random,info"), Some("info"));
+        assert_eq!(icon_from_tags("a,b,c"), None);
+        assert_eq!(icon_from_tags(""), None);
+        assert_eq!(icon_from_tags("needs review"), None);
+    }
+
+    #[test]
+    fn is_icon_url_rejects_url_shapes() {
+        assert!(is_icon_url("https://example.com/a.png"));
+        assert!(is_icon_url("http://example.com/a.png"));
+        assert!(is_icon_url("HTTPS://example.com/a.png"));
+        assert!(is_icon_url("data:image/png;base64,AAAA"));
+        assert!(is_icon_url("blob:https://example.com/x"));
+        assert!(is_icon_url("//example.com/a.png"));
+        assert!(!is_icon_url("warning"));
+        assert!(!is_icon_url("🔔"));
+        assert!(!is_icon_url(""));
+    }
+
+    #[test]
+    fn resolve_icon_explicit_wins_over_tags_and_unknown_falls_back() {
+        // Explicit name wins over a conflicting tag.
+        assert_eq!(resolve_icon(Some("warning"), Some("failure")), (Some("warning".into()), false));
+        // Unknown explicit name falls back to the first mapped tag, flagged ignored.
+        assert_eq!(resolve_icon(Some("nope"), Some("failure,info")), (Some("failure".into()), true));
+        // Unknown explicit name with no mapped tag: default, flagged ignored.
+        assert_eq!(resolve_icon(Some("nope"), None), (None, true));
+        // No explicit: tag fallback, not flagged ignored.
+        assert_eq!(resolve_icon(None, Some("bell")), (Some("bell".into()), false));
+        assert_eq!(resolve_icon(None, None), (None, false));
     }
 
     #[test]

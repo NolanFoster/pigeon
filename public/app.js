@@ -2479,6 +2479,19 @@ function buildTimeEl(msg) {
   return time;
 }
 
+// The shade icon is a bundled, same-origin file chosen at publish time. The
+// server resolves X-Icon / X-Tags to one of these six names (or none); map it
+// back to a path here so the in-app card matches the OS shade. Never accept a
+// publisher string as a URL.
+const ICON_NAMES = ['warning', 'success', 'failure', 'info', 'lock', 'bell'];
+
+function iconUrl(name) {
+  if (typeof name === 'string' && ICON_NAMES.includes(name)) {
+    return `/icons/${name}.png`;
+  }
+  return '/icon-192.png';
+}
+
 function buildCard(msg, ctx) {
   const card = document.createElement('article');
   card.className = `message-card priority-${msg.priority}`;
@@ -2547,6 +2560,17 @@ function buildCard(msg, ctx) {
   if (titleText) {
     const title = document.createElement('h3');
     title.className = 'msg-title';
+    // Same bundled icon as the shade, at 20px, decorative (alt is empty; the
+    // title stays the accessible name).
+    if (msg.icon) {
+      const ic = document.createElement('img');
+      ic.className = 'msg-icon';
+      ic.src = iconUrl(msg.icon);
+      ic.alt = '';
+      ic.width = 20;
+      ic.height = 20;
+      title.appendChild(ic);
+    }
     title.appendChild(document.createTextNode(titleText));
     if (msg.priority >= 3) title.appendChild(buildPriorityBadge(msg.priority));
     left.appendChild(title);

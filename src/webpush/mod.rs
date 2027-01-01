@@ -533,6 +533,22 @@ fn navigate_url(public_origin: &str, topic: &str) -> Option<String> {
     Some(format!("{}/?topic={}", origin, topic))
 }
 
+/// Same-origin icon URL for a declarative notification, or a relative path
+/// when no public origin is configured. Only a bundled icon *name* ever reaches
+/// this: the server resolved `X-Icon`/`X-Tags` to one of the six names (or
+/// None), so a publisher string can never become an off-origin URL here.
+fn icon_url(public_origin: Option<&str>, name: &str) -> String {
+    if let Some(origin) = public_origin {
+        let origin = origin.trim().trim_end_matches('/');
+        if let Ok(url) = worker::Url::parse(origin) {
+            if (url.scheme() == "https" || url.scheme() == "http") && url.host_str().is_some() {
+                return format!("{}/icons/{}.png", origin, name);
+            }
+        }
+    }
+    format!("/icons/{}.png", name)
+}
+
 fn build_plaintext_payload(
     msg: &Message,
     public_origin: Option<&str>,
@@ -575,6 +591,9 @@ fn build_plaintext_payload(
         if let Some(lang) = &msg.language {
             map.insert("language".into(), serde_json::json!(lang));
         }
+        if let Some(icon) = &msg.icon {
+            map.insert("icon".into(), serde_json::json!(icon));
+        }
         // A snooze wake-up (#105) is tagged so the service worker can tell a
         // redelivery from a first delivery: unique tag + renotify, never
         // collapsed into a newer message on the same topic.
@@ -598,6 +617,9 @@ fn build_plaintext_payload(
         }
         if let Some(lang) = &msg.language {
             map.insert("lang".into(), serde_json::json!(lang));
+        }
+        if let Some(icon) = &msg.icon {
+            map.insert("icon".into(), serde_json::json!(icon_url(public_origin, icon)));
         }
         if let Some(origin) = public_origin {
             if let Some(nav) = navigate_url(origin, &msg.topic) {
@@ -677,6 +699,14 @@ fn build_e2ee_payload(msg: &Message, redelivery: bool) -> Vec<u8> {
         "ct": msg.message,
         "created_at": msg.created_at,
     });
+    // The resolved icon name is delivery metadata next to priority (same leak
+    // class as X-Tags), not inside `ct` — the OS toast uses it before decrypt.
+    if let Some(icon) = &msg.icon {
+        with_ct
+            .as_object_mut()
+            .expect("with_ct is an object")
+            .insert("icon".into(), serde_json::json!(icon));
+    }
     if redelivery {
         with_ct
             .as_object_mut()
@@ -694,6 +724,11 @@ fn build_e2ee_payload(msg: &Message, redelivery: bool) -> Vec<u8> {
         "encrypted": true,
         "created_at": msg.created_at,
     });
+    if let Some(icon) = &msg.icon {
+        thin.as_object_mut()
+            .expect("thin is an object")
+            .insert("icon".into(), serde_json::json!(icon));
+    }
     if redelivery {
         thin.as_object_mut()
             .expect("thin is an object")
@@ -859,6 +894,7 @@ mod tests {
             markdown: false,
             encrypted: false,
             language: None,
+            icon: None,
             seq: None,
             author: None,
             reply_to: None,
@@ -949,6 +985,55 @@ mod tests {
         let payload = push_payload(&m, None);
         let v: serde_json::Value = serde_json::from_slice(&payload).unwrap();
         assert!(v.get("language").is_none(), "E2EE language lives in the ciphertext");
+    }
+
+    #[test]
+    fn plaintext_push_carries_icon_name_and_declarative_url() {
+        let m = Message {
+            icon: Some("failure".to_string()),
+            ..base("backup failed")
+        };
+        let payload = push_payload(&m, Some("https://pigeon.example"));
+        let v: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(v["pigeon"]["icon"], serde_json::json!("failure"));
+        assert_eq!(
+            v["notification"]["icon"],
+            serde_json::json!("https://pigeon.example/icons/failure.png")
+        );
+    }
+
+    #[test]
+    fn plaintext_push_icon_is_relative_without_public_origin() {
+        let m = Message {
+            icon: Some("warning".to_string()),
+            ..base("disk full")
+        };
+        let payload = push_payload(&m, None);
+        let v: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(v["notification"]["icon"], serde_json::json!("/icons/warning.png"));
+    }
+
+    #[test]
+    fn plaintext_push_without_icon_omits_icon_fields() {
+        let m = base("plain");
+        let payload = push_payload(&m, Some("https://pigeon.example"));
+        let v: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert!(v["pigeon"].get("icon").is_none());
+        assert!(v["notification"].get("icon").is_none());
+    }
+
+    #[test]
+    fn e2ee_push_carries_icon_as_delivery_metadata_not_in_ct() {
+        let m = Message {
+            encrypted: true,
+            icon: Some("lock".to_string()),
+            message: "short".to_string(),
+            ..base("")
+        };
+        let payload = push_payload(&m, None);
+        let v: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(v["icon"], serde_json::json!("lock"));
+        assert_eq!(v["ct"], serde_json::json!("short"));
     }
 
     #[test]

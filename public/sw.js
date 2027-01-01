@@ -17,6 +17,8 @@ const STATIC_ASSETS = [
   '/', '/index.html', '/style.css', '/theme.js', '/app.js', '/crypto.js', '/keystore.js', '/manifest.json',
   '/badge.png', '/favicon.png', '/apple-touch-icon.png', '/icon-192.png', '/icon-512.png',
   '/icon-maskable-192.png', '/icon-maskable-512.png', '/logo.png',
+  '/icons/warning.png', '/icons/success.png', '/icons/failure.png',
+  '/icons/info.png', '/icons/lock.png', '/icons/bell.png',
   '/vendor/marked.min.js', '/vendor/purify.min.js', '/vendor/Sortable.min.js',
   '/vendor/toastui-editor-all.min.js',
   '/vendor/toastui-editor.min.css', '/vendor/toastui-editor-dark.min.css',
@@ -154,6 +156,9 @@ async function buildNotification(data) {
           markdown: fields.markdown,
           image: fields.image,
           click: fields.click,
+          // The OS toast uses the outer icon (delivery metadata), not anything
+          // the client sealed inside `ct`.
+          icon: data.icon,
           topic: data.topic,
           id: data.id,
           priority: data.priority,
@@ -218,6 +223,7 @@ function buildPlaintext(data) {
       body: truncateChars(message, 120),
       image: data.image || undefined,
       click: data.click || undefined,
+      icon: data.icon || undefined,
       topic: data.topic,
       id: data.id,
       priority,
@@ -232,6 +238,7 @@ function buildPlaintext(data) {
     return {
       title: 'New message',
       body: data.topic || '',
+      icon: data.icon || undefined,
       topic: data.topic,
       id: data.id,
       priority,
@@ -250,6 +257,7 @@ function buildPlaintext(data) {
     body: truncateChars(rest, 120),
     image: data.image || undefined,
     click: data.click || undefined,
+    icon: data.icon || undefined,
     topic: data.topic,
     id: data.id,
     priority,
@@ -263,6 +271,7 @@ function genericEncrypted(data) {
   return {
     title: data.topic ? `🔒 ${data.topic}` : 'New encrypted message',
     body: GENERIC_ENCRYPTED_BODY,
+    icon: data.icon || undefined,
     topic: data.topic,
     id: data.id,
     priority: normalizePriority(data.priority),
@@ -299,6 +308,7 @@ async function tryFetchAndDecrypt(data) {
       markdown: fields.markdown,
       image: fields.image,
       click: fields.click,
+      icon: data.icon,
       topic: data.topic,
       id: data.id,
       priority: data.priority,
@@ -370,6 +380,19 @@ function tagFor(n, priority) {
 function isCollapsingPerTopicTag(tag) {
   if (typeof tag !== 'string' || !tag.startsWith('pigeon:')) return false;
   return tag.indexOf(':', 'pigeon:'.length) === -1;
+}
+
+// The shade icon is a bundled, same-origin file chosen at publish time. The
+// server resolves X-Icon / X-Tags to one of these six names (or none); the SW
+// maps the name back to a path and never passes a publisher string through to
+// showNotification, so no off-origin fetch and no `..`/`:` can escape.
+const ICON_NAMES = ['warning', 'success', 'failure', 'info', 'lock', 'bell'];
+
+function iconUrl(name) {
+  if (typeof name === 'string' && ICON_NAMES.includes(name)) {
+    return `/icons/${name}.png`;
+  }
+  return '/icon-192.png';
 }
 
 // A Copy action that writes the shade body to the clipboard without opening the
@@ -453,7 +476,7 @@ async function showNotificationFor(n) {
   const options = {
     body: n.body,
     tag,
-    icon: '/icon-192.png',
+    icon: iconUrl(n.icon),
     badge: '/badge.png',
     image: n.image,
     silent: decision.silent,

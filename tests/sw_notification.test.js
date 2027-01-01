@@ -147,6 +147,41 @@ test('tagFor collapses priorities 1–4 per topic and keeps 5 unique', () => {
   assert.equal(sandbox.tagFor(message({ topic: undefined }), 3), 'msg-1');
 });
 
+// #104 shade identity: the SW maps a bundled icon name to a same-origin path
+// and never passes a publisher string through to showNotification.
+test('iconUrl maps the six names and never passes through anything else', () => {
+  const { sandbox } = loadSW();
+  assert.equal(sandbox.iconUrl('warning'), '/icons/warning.png');
+  assert.equal(sandbox.iconUrl('success'), '/icons/success.png');
+  assert.equal(sandbox.iconUrl('failure'), '/icons/failure.png');
+  assert.equal(sandbox.iconUrl('info'), '/icons/info.png');
+  assert.equal(sandbox.iconUrl('lock'), '/icons/lock.png');
+  assert.equal(sandbox.iconUrl('bell'), '/icons/bell.png');
+  // Unknown names, URLs and traversal fall back to the default, never a URL.
+  assert.equal(sandbox.iconUrl('not-a-name'), '/icon-192.png');
+  assert.equal(sandbox.iconUrl('https://example.com/a.png'), '/icon-192.png');
+  assert.equal(sandbox.iconUrl('../../etc/passwd'), '/icon-192.png');
+  assert.equal(sandbox.iconUrl(undefined), '/icon-192.png');
+  assert.equal(sandbox.iconUrl(null), '/icon-192.png');
+  assert.equal(sandbox.iconUrl(42), '/icon-192.png');
+});
+
+test('showNotificationFor: bundled icon name maps to a same-origin path', async () => {
+  const { sandbox, calls } = loadSW();
+  await sandbox.showNotificationFor(message({ icon: 'failure' }));
+  assert.equal(calls.shown[0].options.icon, '/icons/failure.png');
+  // The badge is still the monochrome status mark, not the icon.
+  assert.equal(calls.shown[0].options.badge, '/badge.png');
+});
+
+test('showNotificationFor: unknown or missing icon falls back to /icon-192.png', async () => {
+  const { sandbox, calls } = loadSW();
+  await sandbox.showNotificationFor(message({ icon: 'https://evil.example/x.png' }));
+  assert.equal(calls.shown[0].options.icon, '/icon-192.png');
+  await sandbox.showNotificationFor(message({ icon: undefined }));
+  assert.equal(calls.shown[1].options.icon, '/icon-192.png');
+});
+
 test('audibleDecision: priorities 1–3 are always silent and never update the clock', async () => {
   const { sandbox } = loadSW();
   for (const p of [1, 2, 3]) {
