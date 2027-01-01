@@ -548,7 +548,12 @@ Each card has a reply button. Replying shows a "Replying to …" banner over the
    npx wrangler d1 migrations apply DB --remote
    ```
 
-   When upgrading, apply migrations and deploy back to back. Code from after
+   After the first setup you don't need to run this by hand: `npm run deploy`
+   applies any pending migrations and then deploys, and stops before deploying
+   if a migration fails. Point your Workers Builds deploy command for `main`
+   at `npm run deploy` so pushes to `main` do the same.
+
+   If you deploy another way, apply migrations and deploy back to back. Code from after
    `0008_agent_board.sql` reads columns that migration adds, so it fails
    against an unmigrated database. Messages the older code publishes after
    the migration have no `seq`: they still show in the web app but never
@@ -592,8 +597,11 @@ only a local-dev fallback when the secret is absent.
 6. **Deploy:**
 
    ```bash
-   npx wrangler deploy
+   npm run deploy
    ```
+
+   This applies pending D1 migrations before `wrangler deploy`, so new code
+   never goes live against an older database.
 
 ### Local Development
 
